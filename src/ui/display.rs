@@ -20,7 +20,8 @@ use crate::native_path::SafeDisplayPath;
 use crate::os::is_user_admin;
 use crate::scan_coordinator::SchedulerSnapshot;
 use crate::state::deletion_work::{
-    DeletionWork, DeletionWorkPhaseSnapshot, MAX_DELETION_WORK_ITEMS, WorkRailItem, WorkRailStatus,
+    DeletionWork, DeletionWorkPhaseSnapshot, MAX_DELETION_WORK_ITEMS, MapWait, WorkRailItem,
+    WorkRailStatus,
 };
 use crate::state::files::tree_view::TreeView;
 use crate::state::tiles::{Board, FileType, Tile};
@@ -1065,8 +1066,8 @@ fn work_status_marker(work: WorkRailItem<'_>, ascii: bool) -> &'static str {
         (WorkRailStatus::AwaitingConfirmation, _) => "!",
         (WorkRailStatus::Planning, true) => "~",
         (WorkRailStatus::Planning, false) => "◌",
-        (WorkRailStatus::Queued, true) => "+",
-        (WorkRailStatus::Queued, false) => "◍",
+        (WorkRailStatus::Queued | WorkRailStatus::WaitingForMap(_), true) => "+",
+        (WorkRailStatus::Queued | WorkRailStatus::WaitingForMap(_), false) => "◍",
         (WorkRailStatus::Executing, true) => "*",
         (WorkRailStatus::Executing, false) => "◉",
     }
@@ -1234,6 +1235,7 @@ fn deletion_activity_label(work: WorkRailItem<'_>) -> &'static str {
         WorkRailStatus::Planning => "Deletion: checking current files in background",
         WorkRailStatus::AwaitingConfirmation => "Deletion: waiting for confirmation",
         WorkRailStatus::Queued => "Deletion: queued behind active work",
+        WorkRailStatus::WaitingForMap(_) => "Deletion: waiting for the map to update",
         WorkRailStatus::Executing => "Deletion: running in background",
     }
 }
@@ -1636,14 +1638,9 @@ fn header_status_line(
         } => Some(match ui_effects.publication_progress {
             // The scanner is done; the map is being finished. What moves on screen is how far, and
             // how long it has taken.
-            Some(PublicationProgress {
-                done,
-                total,
-                elapsed_tenths,
-            }) => format!(
-                "~ SCANNING {separator} finishing the map {done}/{total} {separator} {}.{} s",
-                elapsed_tenths / 10,
-                elapsed_tenths % 10
+            Some(progress) => format!(
+                "~ SCANNING {separator} finishing the map {}",
+                publication_progress_text(progress, separator)
             ),
             None => ui_effects.last_read_path.as_ref().map_or_else(
                 || "~ SCANNING".to_string(),
@@ -1658,7 +1655,14 @@ fn header_status_line(
     };
     let deletion_status = deletion_work
         .foreground_rail_item_with_phase_snapshot(Some(deletion_phase))
-        .map(|item| deletion_work_status(item, deletion_work.len(), ascii));
+        .map(|item| {
+            // `status_with_safety` puts the safety label and a separator before the status.
+            let safety_width = safety_label(reduced_guardrails, elevated, context_width, ascii)
+                .map_or(0, |label| label.width().saturating_add(3));
+            let width =
+                context_width.saturating_sub(u16::try_from(safety_width).unwrap_or(u16::MAX));
+            deletion_work_status(item, deletion_work.len(), ascii, width)
+        });
     let transient_status =
         (if presentation_is_loading(ui_mode) || presentation_is_rebuilding(ui_mode) {
             deletion_status.or(mode_status)
@@ -1784,7 +1788,69 @@ fn filter_control_hint_line(theme: Theme) -> Line<'static> {
     styled_control_hints(&[&apply, &cancel], true, theme)
 }
 
-fn deletion_work_status(item: WorkRailItem<'_>, total: usize, ascii: bool) -> String {
+/// How far a map being built has got and how long it has taken: `5/12 · 2.7 s`.
+fn publication_progress_text(progress: PublicationProgress, separator: &str) -> String {
+    let PublicationProgress {
+        done,
+        total,
+        elapsed_tenths,
+    } = progress;
+    format!(
+        "{done}/{total} {separator} {}.{} s",
+        elapsed_tenths / 10,
+        elapsed_tenths % 10
+    )
+}
+
+/// The least of a path worth showing beside the long form of [`map_wait_status`], and beside its
+/// short form: enough for the end of a name behind the marker of a cut.
+const MAP_WAIT_PATH_WIDTH: usize = 20;
+const MAP_WAIT_SHORT_PATH_WIDTH: usize = 10;
+
+/// The header's text for a deletion that waits for the map, in `width` columns. A status too long
+/// for the header would be cut in its middle, which is where the name and the count of waiting
+/// deletions stand, so what gives way is chosen here: the middle of the path, then the longer
+/// words, then the path, which the tile and the selected-item panel still name. The count and the
+/// map stay, because they say why the queue does not move.
+fn map_wait_status(
+    path: &str,
+    waiting: usize,
+    wait: MapWait,
+    separator: &str,
+    width: u16,
+) -> String {
+    let suffix = |counted: &str| {
+        let map = wait.progress.map_or_else(
+            || "updating the map".to_owned(),
+            |progress| {
+                format!(
+                    "{counted} {}",
+                    publication_progress_text(progress, separator)
+                )
+            },
+        );
+        format!(" {separator} {waiting} waiting {separator} {map}")
+    };
+    let fitted = |prefix: &str, suffix: &str, least: usize| {
+        let room = usize::from(width).saturating_sub(prefix.width().saturating_add(suffix.width()));
+        (room >= path.width().min(least)).then(|| {
+            let path = truncate_middle(path, u16::try_from(room).unwrap_or(u16::MAX));
+            format!("{prefix}{path}{suffix}")
+        })
+    };
+    fitted(
+        "Deletion queued: ",
+        &suffix("updating the map"),
+        MAP_WAIT_PATH_WIDTH,
+    )
+    .unwrap_or_else(|| {
+        let suffix = suffix("map");
+        fitted("Queued: ", &suffix, MAP_WAIT_SHORT_PATH_WIDTH)
+            .unwrap_or_else(|| format!("Queued{suffix}"))
+    })
+}
+
+fn deletion_work_status(item: WorkRailItem<'_>, total: usize, ascii: bool, width: u16) -> String {
     let separator = if ascii { "." } else { "·" };
     let waiting = total.saturating_sub(1);
     if matches!(item.status, WorkRailStatus::Executing) && item.is_preparing() {
@@ -1809,6 +1875,9 @@ fn deletion_work_status(item: WorkRailItem<'_>, total: usize, ascii: bool) -> St
                 "Deletion queued: {} {separator} {waiting} waiting",
                 item.path
             )
+        }
+        WorkRailStatus::WaitingForMap(wait) => {
+            map_wait_status(item.path, waiting, wait, separator, width)
         }
         WorkRailStatus::Executing => {
             let completed = item.completed.map_or(0, |progress| {
@@ -3669,6 +3738,242 @@ mod tests {
             theme,
         );
         assert!(line_text(&header).contains("Verifying deletion"));
+    }
+
+    /// A tree of one file with the cursor on it, and background work that has that file queued
+    /// for deletion.
+    fn tree_board_and_queued_deletion(root: &Path) -> (SnapshotTree, Board, DeletionWork) {
+        let path = root.join("selected-entry");
+        fs::write(&path, b"selected contents").expect("fixture should be written");
+        let metadata = fs::symlink_metadata(&path).expect("fixture metadata should exist");
+        let identity = identity_for(&path, &metadata)
+            .expect("fixture identity should be readable")
+            .expect("fixture should not be a link");
+        let (tree, entry) = concrete_file_tree(root, &path, &metadata, &identity);
+        let mut board = Board::new();
+        board.change_area(Rect::new(0, 0, 80, 10));
+        board.change_files(tree.files_in_current_folder(0, true, &[]));
+        board.set_selected_index(0);
+        let relative = entry.path.clone();
+        let target = SnapshotTree::deletion_target_from_entry(
+            root.to_path_buf(),
+            NodeId(1),
+            &relative,
+            entry,
+            true,
+        )
+        .expect("selected file should retain a deletion target");
+        let mut work = DeletionWork::new();
+        work.enqueue_confirmation(target, true, 1024, Duration::ZERO)
+            .expect("background deletion should retain the selected target");
+        (tree, board, work)
+    }
+
+    /// The map the last deletion made stale holds the next deletion back for as long as the store
+    /// thread takes to build the one without it. The header no longer says that work nothing has
+    /// started on is being checked or is queued behind other work: it says what the work waits
+    /// for, counts how far that has got once there is something to count, and does so in ASCII
+    /// too.
+    #[test]
+    fn the_header_says_what_a_deletion_that_waits_for_the_map_waits_for() {
+        let root = tempfile::tempdir().expect("display root should exist");
+        let (tree, board, mut work) = tree_board_and_queued_deletion(root.path());
+        let header = |work: &DeletionWork, ascii: bool| {
+            line_text(&header_status_line(
+                &tree,
+                &board,
+                &UiMode::Normal,
+                &UiEffects::new(),
+                work,
+                work.presentation_snapshot(),
+                None,
+                "Excise Dark",
+                false,
+                false,
+                false,
+                false,
+                ascii,
+                200,
+                Theme::for_id(ThemeId::ExciseDark),
+            ))
+        };
+        assert!(header(&work, false).contains("Checking deletion"));
+
+        // The wait has only just begun, so there is nothing to count yet.
+        work.set_map_wait(Some(MapWait { progress: None }));
+        let bare = header(&work, false);
+        assert!(bare.contains("Deletion queued: "), "{bare}");
+        assert!(bare.contains("0 waiting · updating the map"), "{bare}");
+        assert!(!bare.contains("Checking deletion"), "{bare}");
+        assert!(!bare.contains("/12"), "{bare}");
+
+        work.set_map_wait(Some(MapWait {
+            progress: Some(PublicationProgress {
+                done: 5,
+                total: 12,
+                elapsed_tenths: 27,
+            }),
+        }));
+        assert!(
+            header(&work, false).ends_with("0 waiting · updating the map 5/12 · 2.7 s"),
+            "{}",
+            header(&work, false)
+        );
+        assert!(
+            header(&work, true).ends_with("0 waiting . updating the map 5/12 . 2.7 s"),
+            "{}",
+            header(&work, true)
+        );
+
+        // The badge of a reduced guard takes its columns from the path, not from the status.
+        for reduced_guardrails in [false, true] {
+            let narrow = line_text(&header_status_line(
+                &tree,
+                &board,
+                &UiMode::Normal,
+                &UiEffects::new(),
+                &work,
+                work.presentation_snapshot(),
+                None,
+                "Excise Dark",
+                false,
+                reduced_guardrails,
+                false,
+                false,
+                false,
+                80,
+                Theme::for_id(ThemeId::ExciseDark),
+            ));
+            assert!(narrow.width() <= 80, "{narrow}");
+            assert!(narrow.ends_with("0 waiting · map 5/12 · 2.7 s"), "{narrow}");
+            assert_eq!(
+                narrow.contains("! REDUCED DELETE GUARD"),
+                reduced_guardrails,
+                "{narrow}"
+            );
+        }
+    }
+
+    /// A header too narrow for the whole status gives up the middle of the path, then the longer
+    /// words, then the path: never the count of waiting deletions or what they wait for. 61 and 41
+    /// columns are what terminals of 80 and 60 leave beside a store label of 16.
+    #[test]
+    fn a_narrow_header_keeps_the_name_the_count_and_the_map_a_deletion_waits_for() {
+        let status = |width: u16, ascii: bool, progress: Option<PublicationProgress>| {
+            deletion_work_status(
+                WorkRailItem {
+                    path: "/Users/reader/projects/archive/queue-b",
+                    status: WorkRailStatus::WaitingForMap(MapWait { progress }),
+                    planned_entries: None,
+                    completed: None,
+                    mutation_started: None,
+                    confirmed_at: None,
+                },
+                4,
+                ascii,
+                width,
+            )
+        };
+        let counting = Some(PublicationProgress {
+            done: 5,
+            total: 12,
+            elapsed_tenths: 27,
+        });
+        assert_eq!(
+            status(120, false, counting),
+            "Deletion queued: /Users/reader/projects/archive/queue-b · 3 waiting · updating the map 5/12 · 2.7 s"
+        );
+        assert_eq!(
+            status(61, false, counting),
+            "Queued: /Users/r[...]e/queue-b · 3 waiting · map 5/12 · 2.7 s"
+        );
+        assert_eq!(
+            status(61, true, counting),
+            "Queued: /Users/r[...]e/queue-b . 3 waiting . map 5/12 . 2.7 s"
+        );
+        assert_eq!(
+            status(41, false, counting),
+            "Queued · 3 waiting · map 5/12 · 2.7 s"
+        );
+        assert_eq!(
+            status(41, false, None),
+            "Queued · 3 waiting · updating the map"
+        );
+        // The stages and the seconds may each gain a digit without pushing the name out.
+        let longest = Some(PublicationProgress {
+            done: 11,
+            total: 12,
+            elapsed_tenths: 1234,
+        });
+        for width in 41..=200 {
+            let text = status(width, false, longest);
+            assert!(text.width() <= usize::from(width), "{width}: {text}");
+            assert!(text.contains("3 waiting"), "{width}: {text}");
+            assert!(text.ends_with("map 11/12 · 123.4 s"), "{width}: {text}");
+            if width >= 61 {
+                assert!(text.contains("queue-b"), "{width}: {text}");
+            }
+        }
+    }
+
+    /// The list's marker and the selected-item panel say it too, in place of "queued behind
+    /// active work", which nothing is.
+    #[test]
+    fn the_list_and_the_inspector_say_a_deletion_waits_for_the_map() {
+        let root = tempfile::tempdir().expect("display root should exist");
+        let (tree, board, mut work) = tree_board_and_queued_deletion(root.path());
+        work.set_map_wait(Some(MapWait { progress: None }));
+        let theme = Theme::for_id(ThemeId::ExciseDark);
+
+        let list_area = Rect::new(0, 0, 80, 1);
+        let mut list_buffer = Buffer::empty(list_area);
+        render_list_with_work(
+            &mut list_buffer,
+            list_area,
+            &board,
+            Some(&tree),
+            Some(&work),
+            work.presentation_snapshot(),
+            theme,
+            false,
+            Duration::ZERO,
+            false,
+            false,
+            false,
+        );
+        let list_text = list_buffer
+            .content
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert!(list_text.contains("◍"), "{list_text}");
+
+        let inspector_area = Rect::new(0, 0, 80, INSPECTOR_HEIGHT);
+        let mut inspector_buffer = Buffer::empty(inspector_area);
+        render_inspector_with_work(
+            &mut inspector_buffer,
+            inspector_area,
+            &tree,
+            &board,
+            Some(&work),
+            work.presentation_snapshot(),
+            Some(&UiEffects::new()),
+            &UiMode::Normal,
+            theme,
+            false,
+            false,
+            Duration::ZERO,
+        );
+        let inspector_text = inspector_buffer
+            .content
+            .iter()
+            .map(Cell::symbol)
+            .collect::<String>();
+        assert!(
+            inspector_text.contains("Deletion: waiting for the map to update"),
+            "{inspector_text}"
+        );
+        assert!(!inspector_text.contains("queued behind active work"));
     }
 
     #[test]
