@@ -1545,9 +1545,8 @@ pub(crate) trait Drive: Sized {
         self.send_input(b"q")?;
         let opened = self.wait_until(deadline, |driver| {
             // The frame event that counts the key, not its mark: the key that follows only quits,
-            // so nothing destructive depends on the screen being exact, and waiting for the end of
-            // the frame would press it after the program has begun drawing the next one, which a
-            // quit on a slow terminal then has to wait for (`quit_ms`).
+            // so nothing destructive depends on the screen being exact, and a person answers the
+            // prompt when it can be read, not when the terminal has drawn the rest of the frame.
             driver.live().frame_reflecting_inputs()?;
             let prompted = driver.live().events.events()[events_before..]
                 .iter()

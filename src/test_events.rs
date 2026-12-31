@@ -51,9 +51,11 @@
 //! ```
 //!
 //! `<seq>` is the decimal `seq` of the `frame` event the mark follows. The writer never
-//! reorders or drops what it is handed, so the mark reaches the terminal after every byte of
-//! its frame and before every byte of a later frame and of the restoration sequence: a reader
-//! that has read up to a mark has read exactly the frames up to that `seq`.
+//! reorders what it is handed, so the mark reaches the terminal after every byte of its frame
+//! and before every byte of a later frame and of the restoration sequence: a reader that has
+//! read up to a mark has read exactly the frames up to that `seq`. Restoring the terminal gives
+//! up the frames it has not taken yet, and their marks with them, so the last frames of a run
+//! can have an event and no mark.
 //!
 //! - **One mark per event.** `frame` returns the `seq` only when it wrote the event and the
 //!   channel is still open afterwards. A frame whose event was not written, because the channel

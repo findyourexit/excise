@@ -513,7 +513,7 @@ fn frame_marks_in(output: &[u8]) -> anyhow::Result<Vec<FrameMark>> {
 /// screen shows. This runs the normal quit flow in a pseudo-terminal and reads the marks from
 /// the exact bytes the terminal received.
 #[test]
-fn every_frame_event_has_its_mark_in_the_terminal_output() -> anyhow::Result<()> {
+fn every_frame_up_to_the_quit_has_its_mark_in_the_terminal_output() -> anyhow::Result<()> {
     if windows_conpty() {
         // ConPTY repaints the screen instead of relaying Excise's bytes, so it may drop or
         // rewrite a sequence it does not know, and the marks cannot be looked for in what it
@@ -536,8 +536,9 @@ fn every_frame_event_has_its_mark_in_the_terminal_output() -> anyhow::Result<()>
     assert_screen_at_marks(&run, &marks)
 }
 
-/// The marks are exactly the `frame` events: the same numbers, in the same order, each once. The
-/// writer thread drains before the process exits, so none may be missing.
+/// The marks are the `frame` events from the first on: the same numbers, in the same order, each
+/// once. A quit gives up the frames the terminal has not taken, and their marks, so the last frames
+/// may have none, but only those drawn after the quit dialog, whose frame the session waits for.
 fn assert_marks_are_the_frame_events(run: &PtyRun, marks: &[FrameMark]) {
     let frames: Vec<u64> = run
         .events
@@ -550,9 +551,26 @@ fn assert_marks_are_the_frame_events(run: &PtyRun, marks: &[FrameMark]) {
         !frames.is_empty(),
         "the run drew no frame, so there is nothing to mark"
     );
-    assert_eq!(
-        marked, frames,
-        "the marks must be exactly the frame events, in order, each once"
+    // The first frame that counts the `q`: the session answers its prompt only once it has arrived.
+    let quit_prompt = run
+        .events
+        .iter()
+        .position(|event| event.kind == "quit_prompt")
+        .expect("the run must build the quit prompt");
+    let quit_frame = run.events[quit_prompt..]
+        .iter()
+        .find(|event| event.kind == "frame")
+        .and_then(|event| event.number("seq"))
+        .expect("the quit dialog must be drawn");
+    assert!(
+        frames.starts_with(&marked),
+        "the marks must be the frame events from the first on, in order, each once: \
+         marks {marked:?}, frames {frames:?}"
+    );
+    assert!(
+        marked.last() >= Some(&quit_frame),
+        "only a frame drawn after the quit dialog (frame {quit_frame}) may be given up: \
+         marks {marked:?}, frames {frames:?}"
     );
 }
 
@@ -762,7 +780,7 @@ fn assert_barrier_requests_were_answered(run: &PtyRun) -> anyhow::Result<()> {
         "the `/` is one input, and the request behind it is none"
     );
 
-    // The mark of a frame says where the screen shows it, and the marks are exactly the frames.
+    // The mark of a frame says where the screen shows it.
     let marks = frame_marks_in(&run.output_raw)?;
     assert_marks_are_the_frame_events(run, &marks);
     let shown = screens_at_marks(&run.output_raw, &marks);
@@ -789,7 +807,7 @@ fn assert_barrier_requests_were_answered(run: &PtyRun) -> anyhow::Result<()> {
         "the frame that answers the request written right behind `/` does not show the filter \
          prompt:\n{after}"
     );
-    // Every answer has its mark, like every frame.
+    // Every answer has its mark, like every frame before the quit.
     screen_at(first)?;
     Ok(())
 }
@@ -901,12 +919,28 @@ struct QuitFlow {
     quit_started: Instant,
 }
 
+/// Waits until the terminal has received the mark of frame `seq`, and so every byte of the frame.
+fn wait_for_mark(output: &SharedOutput, seq: u64) -> anyhow::Result<()> {
+    let mut mark = FRAME_MARK_PREFIX.to_vec();
+    mark.extend_from_slice(seq.to_string().as_bytes());
+    mark.push(FRAME_MARK_END);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    while find_bytes(&captured_bytes(output), &mark, 0).is_none() {
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for the mark of frame {seq}");
+        }
+        thread::sleep(SCREEN_POLL_INTERVAL);
+    }
+    Ok(())
+}
+
 /// Quits a normal session: first frame, finished scan, the writes of its `probe`, `q`, its
-/// dialog, then `y`.
+/// dialog, then `y` once the terminal has received the dialog's frame.
 fn drive_quit_flow(
     probe: Probe,
     events: &mut EventTail,
     writer: &SharedWriter,
+    output: &SharedOutput,
     spawn_started: Instant,
 ) -> anyhow::Result<QuitFlow> {
     let first = events.wait_for("the first frame", STARTUP_TIMEOUT, |event| {
@@ -940,6 +974,15 @@ fn drive_quit_flow(
         },
     )?;
     let input_to_frame = frame.observed.duration_since(input_started);
+
+    // A quit gives up the frames the terminal has not taken. Once this one has arrived, only frames
+    // drawn after it can be missing from the output (`assert_marks_are_the_frame_events`).
+    if !windows_conpty() {
+        let seq = frame
+            .number("seq")
+            .context("the frame drawing the quit prompt reports no `seq`")?;
+        wait_for_mark(output, seq)?;
+    }
 
     let quit_started = Instant::now();
     write_input(writer, b"y")?;
@@ -1015,7 +1058,7 @@ fn drive_normal_flow(
 ) -> anyhow::Result<Option<QuitFlow>> {
     let flow = match channel {
         Channel::Events => {
-            let quit = drive_quit_flow(probe, events, writer, spawn_started);
+            let quit = drive_quit_flow(probe, events, writer, output, spawn_started);
             quit.map(Some)
         }
         Channel::ScreenOnly => quit_by_screen(probe, output, writer).map(|()| None),

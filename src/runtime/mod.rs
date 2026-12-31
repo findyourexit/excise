@@ -1539,7 +1539,8 @@ where
     /// Draws the next frame reflecting input just processed, without waiting for a still-draining
     /// frame: see `render`'s doc for why input does not coalesce behind scan or animation output.
     /// Its bytes still queue strictly after whatever is already draining or queued (`FrameSink`
-    /// never reorders or drops what it is handed), so this cannot show the input out of order.
+    /// never reorders what it is handed, and drops frames only once the terminal is being
+    /// restored), so this cannot show the input out of order.
     fn render_reflecting_input(&mut self) -> Result<bool, AppError> {
         self.render_with_backlog_gate(false)
     }
@@ -1592,7 +1593,8 @@ where
     /// Reports the frame `render_if_dirty` just drew to the test event channel and, when that
     /// wrote its `frame` event and a terminal writer exists, marks it in the terminal output.
     /// The mark is queued behind the frame's own bytes, which the same writer already holds, so
-    /// it reaches the terminal after every one of them and before anything later.
+    /// it reaches the terminal after every one of them and before anything later. Restoration
+    /// that gives up the frame gives up its mark too.
     ///
     /// Without `EXCISE_TEST_EVENTS` this does nothing. An in-process run has no terminal writer
     /// (`frame_sink` is `None`) and gets the event only. A mark that cannot be queued fails the
@@ -1602,7 +1604,7 @@ where
             return Ok(());
         };
         if let Some(sink) = &self.frame_sink {
-            sink.enqueue(crate::test_events::frame_mark(seq))
+            sink.enqueue_frame(crate::test_events::frame_mark(seq))
                 .map_err(|error| AppError::terminal("draw", error))?;
         }
         Ok(())

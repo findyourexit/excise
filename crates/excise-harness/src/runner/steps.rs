@@ -957,9 +957,9 @@ impl Executor<'_> {
 
     /// Presses `q`, waits for the quit dialog, and confirms it with `y`.
     ///
-    /// The `y` waits for nothing but the frame event that counts the `q`, which is what keeps a
-    /// quit on a slow terminal from pressing it after the program has begun drawing the next
-    /// frame (`quit_ms`). That holds while no key of the scenario's own has asked for a deletion.
+    /// The `y` waits for the frame event that counts the `q` and for the prompt on the screen, not
+    /// for the end of that frame. That holds while no key of the scenario's own has asked for a
+    /// deletion.
     /// After one has (`Live::note_raw_write`), a dialog for it can be unread, covered by a prompt,
     /// or still to be drawn, and the `q` can restore it instead of opening the prompt that the
     /// frame event and a stale screen say is open. Then the `q` goes out as always, and the `y`

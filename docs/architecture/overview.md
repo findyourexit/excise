@@ -25,7 +25,7 @@ Excise validates command-line options, environment variables, and the TOML confi
 
 ### Terminal Session
 
-A terminal-session guard owns raw input mode, the separate screen, cursor visibility, colors, and optional mouse capture. It restores the terminal after normal return, a typed error, a panic, a boundary-safe cancellation, or an external signal or console control event. Restoration is ordered after every frame byte the terminal writer thread has been handed and waits for it, bounded, so a terminal that never reads anything cannot hang exit.
+A terminal-session guard owns raw input mode, the separate screen, cursor visibility, colors, and optional mouse capture. It restores the terminal after normal return, a typed error, a panic, a boundary-safe cancellation, or an external signal or console control event. Restoration gives up the frames the terminal has not taken yet, goes through the terminal writer thread behind what that thread is still writing, and waits for it, bounded, so a slow terminal does not hold up exit and one that never reads anything cannot hang it.
 
 ### Main Loop
 
