@@ -1,6 +1,6 @@
 schema_version = 1
 name = "idle-after-complete-default"
-description = "Under default motion, once the scan completes and settles, a quiet terminal with no input shows 0 bytes of output and at most 50 ms of CPU over a 5 s window that starts 3.2 s after the last state change (one sheen cycle). The sheen plays one more cycle after the last input or state change and then settles instead of animating indefinitely (F3)."
+description = "Under default motion, once the scan completes and settles, a quiet terminal with no input shows 0 bytes of output and at most 50 ms of CPU over a 5 s window that starts 3.7 s after the header reads COMPLETE: one sheen cycle (3.2 s), and 0.5 s for the frame that draws the settled sheen once the cycle is over. The sheen plays one more cycle after the last input or state change and then settles instead of animating indefinitely (F3)."
 fixture = "delete-folder"
 profiles = ["default"]
 tier = "full"
@@ -16,7 +16,7 @@ step = "settle"
 
 [[steps]]
 step = "idle"
-after_ms = 3200
+after_ms = 3700
 window_ms = 5000
 
 [[steps]]
