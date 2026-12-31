@@ -119,14 +119,13 @@ fn combined_truecolour_background_start(sequence: &[u8]) -> Option<usize> {
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// How long [`TerminalSession::restore`] and the panic hook wait for the terminal writer thread
-/// to drain every byte handed to it (frames plus the restoration sequence) before giving up and
-/// returning anyway.
+/// to write the restoration sequence before giving up and returning anyway.
 ///
-/// A worst-case full-screen redraw at 120x40 is a few hundred kilobytes of ANSI (cursor moves,
-/// colour commands, glyphs) even without a coalescing opportunity; at the slowest terminal excise
-/// is required to stay independent of (150 KB/s), draining one such frame takes a little over
-/// three seconds. This bound gives that legitimate case comfortable headroom while still giving
-/// up on a terminal that genuinely never reads anything, so a hung terminal cannot hang exit.
+/// Frames the terminal has not taken are given up first, so ahead of the sequence there is at
+/// most the slice being written (`FRAME_SLICE_BYTES`) and what the system's terminal buffer
+/// already holds: a fraction of a second at the slowest terminal excise is required to stay
+/// independent of (150 KB/s). The bound leaves ample room for that and still gives up on a
+/// terminal that genuinely never reads anything, so a hung terminal cannot hang exit.
 const RESTORE_DRAIN_BOUND: Duration = Duration::from_secs(5);
 
 /// Thread name for the dedicated terminal-output writer ([`spawn_frame_writer`]).
@@ -136,7 +135,7 @@ const FRAME_WRITER_THREAD_NAME: &str = "excise-terminal-writer";
 /// [`FrameSink`] clone (the render gate, and the restoration path).
 struct DrainState {
     /// Count of chunks handed to the writer thread that have not yet finished writing (or been
-    /// dropped on the failure path). The enqueuing thread increments this strictly before
+    /// given up, or dropped on the failure path). The enqueuing thread increments this strictly before
     /// sending its chunk; the writer thread decrements it strictly after that same chunk's write
     /// (or discard) completes. Every increment has exactly one matching decrement, both ordered
     /// around that one chunk's own send/receive rather than around "is the queue empty right
@@ -146,15 +145,35 @@ struct DrainState {
     /// (or discarded because delivery is impossible): the owner loop may render a new frame, and
     /// a bounded wait may stop polling.
     pending: AtomicUsize,
+    /// Set once, by restoration: the frame bytes not yet written are given up
+    /// ([`FrameSink::abandon_frames`]).
+    frames_abandoned: AtomicBool,
     /// The first write error the background thread hit, if any, taken and surfaced the next time
     /// a frame is rendered or the terminal is restored.
     failure: Mutex<Option<io::Error>>,
+}
+
+/// What the writer thread is handed, in order.
+enum Chunk {
+    /// Bytes of a frame, or the mark that follows one: worth nothing once the screen is left.
+    Frame(Vec<u8>),
+    /// A terminal-session sequence (entry or restoration), which is always written whole.
+    Session(Vec<u8>),
+}
+
+impl Chunk {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Frame(bytes) | Self::Session(bytes) => bytes,
+        }
+    }
 }
 
 impl DrainState {
     fn new() -> Self {
         Self {
             pending: AtomicUsize::new(0),
+            frames_abandoned: AtomicBool::new(false),
             failure: Mutex::new(None),
         }
     }
@@ -174,12 +193,13 @@ impl DrainState {
 /// Hands frame and terminal-session bytes to a dedicated writer thread so a slow terminal cannot
 /// block the owner loop: [`FrameWriter`] (the `CrosstermBackend` writer) and the terminal-session
 /// entry and restoration sequences all enqueue onto the same ordered channel through a clone of
-/// this handle, so their bytes are written in the order they were produced and never interleaved
-/// or dropped. See `docs/architecture/background-tasks.md`'s "Terminal Output Writer" section for
-/// the design and the alternatives considered.
+/// this handle, so their bytes are written in the order they were produced and never interleaved.
+/// None is dropped until restoration gives up the frames the terminal has not taken. See
+/// `docs/architecture/background-tasks.md`'s "Terminal Output Writer" section for the design and
+/// the alternatives considered.
 #[derive(Clone)]
 pub struct FrameSink {
-    chunks: Sender<Vec<u8>>,
+    chunks: Sender<Chunk>,
     state: Arc<DrainState>,
     /// A direct handle to the same destination the writer thread writes to, used only as a
     /// fallback when the ordered channel cannot be used: see `restore_commands`.
@@ -201,11 +221,21 @@ impl FrameSink {
         self.state.take_failure()
     }
 
-    /// Hands `bytes` to the writer thread, ordered after everything already queued. Returns
-    /// immediately without waiting for the terminal to absorb anything, which is the point: see
-    /// [`FrameWriter::flush`]. Empty input is a no-op.
+    /// Hands the bytes of a session sequence to the writer thread, ordered after everything
+    /// already queued. Returns immediately without waiting for the terminal to absorb anything,
+    /// which is the point: see [`FrameWriter::flush`]. Empty input is a no-op.
     pub(crate) fn enqueue(&self, bytes: Vec<u8>) -> io::Result<()> {
-        self.try_enqueue(bytes).map_err(|_bytes| {
+        self.enqueue_chunk(Chunk::Session(bytes))
+    }
+
+    /// Like `enqueue`, for the bytes of a frame and for the mark that follows them, which
+    /// restoration may give up (`abandon_frames`).
+    pub(crate) fn enqueue_frame(&self, bytes: Vec<u8>) -> io::Result<()> {
+        self.enqueue_chunk(Chunk::Frame(bytes))
+    }
+
+    fn enqueue_chunk(&self, chunk: Chunk) -> io::Result<()> {
+        self.try_enqueue(chunk).map_err(|_chunk| {
             io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "the terminal writer thread has stopped",
@@ -213,19 +243,27 @@ impl FrameSink {
         })
     }
 
-    /// Like `enqueue`, but returns `bytes` back on failure instead of discarding them, so a
-    /// caller that cannot afford to lose them (restoration) can fall back to writing them
-    /// another way. This fails once the writer thread has stopped entirely: its receiver was
-    /// dropped, for example because it panicked and fully unwound.
-    fn try_enqueue(&self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
-        if bytes.is_empty() {
+    /// Like `enqueue_chunk`, but returns the chunk back on failure instead of discarding it, so a
+    /// caller that cannot afford to lose it (restoration) can fall back to writing it another
+    /// way. This fails once the writer thread has stopped entirely: its receiver was dropped, for
+    /// example because it panicked and fully unwound.
+    fn try_enqueue(&self, chunk: Chunk) -> Result<(), Chunk> {
+        if chunk.bytes().is_empty() {
             return Ok(());
         }
         self.state.pending.fetch_add(1, Ordering::Release);
-        self.chunks.send(bytes).map_err(|error| {
+        self.chunks.send(chunk).map_err(|error| {
             self.state.pending.fetch_sub(1, Ordering::Release);
             error.into_inner()
         })
+    }
+
+    /// Gives up every frame byte the terminal has not taken, for good: the writer thread stops
+    /// after the slice it is writing and skips every frame behind it. Only for restoration. What
+    /// the terminal shows is then no longer what Ratatui believes it drew, which matters to no one
+    /// once the screen is being left, and would corrupt every later frame before that.
+    fn abandon_frames(&self) {
+        self.state.frames_abandoned.store(true, Ordering::Release);
     }
 
     /// Waits for the writer thread to confirm every byte handed to it so far has been written,
@@ -260,7 +298,7 @@ impl io::Write for FrameWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         let bytes = std::mem::take(&mut self.pending);
-        self.sink.enqueue(bytes)
+        self.sink.enqueue_frame(bytes)
     }
 }
 
@@ -278,7 +316,7 @@ pub(crate) fn spawn_frame_writer(
     inner: impl io::Write + Send + 'static,
     direct: impl io::Write + Send + 'static,
 ) -> io::Result<(FrameWriter, FrameSink)> {
-    let (chunks, receiver) = unbounded::<Vec<u8>>();
+    let (chunks, receiver) = unbounded::<Chunk>();
     let state = Arc::new(DrainState::new());
     let thread_state = Arc::clone(&state);
     thread::Builder::new()
@@ -298,14 +336,59 @@ pub(crate) fn spawn_frame_writer(
     ))
 }
 
+/// The most bytes of a frame written at once, unless a longer run holds no escape sequence: how
+/// much of a frame restoration can still have to wait for once it has given the frames up. It is
+/// 27 ms at 150 KB/s, and a dozen writes for a full-colour frame at 120x40.
+const FRAME_SLICE_BYTES: usize = 4 * 1024;
+
+/// How many bytes of a frame to write before looking again whether it has been given up. The cut
+/// is always right before an escape sequence, where the terminal is between commands and between
+/// characters, so whatever is written next is read as what it is.
+fn frame_slice_len(frame: &[u8]) -> usize {
+    const ESCAPE: u8 = 0x1b;
+    if frame.len() <= FRAME_SLICE_BYTES {
+        return frame.len();
+    }
+    let (within, beyond) = frame.split_at(FRAME_SLICE_BYTES + 1);
+    // The first byte is no place to cut: nothing would be written.
+    within[1..]
+        .iter()
+        .rposition(|byte| *byte == ESCAPE)
+        .map(|index| index + 1)
+        .or_else(|| {
+            beyond
+                .iter()
+                .position(|byte| *byte == ESCAPE)
+                .map(|index| within.len() + index)
+        })
+        .unwrap_or(frame.len())
+}
+
+/// Writes one chunk and flushes it. A frame is written in slices, and what is left of it is
+/// skipped once the frames have been given up; a session sequence is always written whole.
+fn write_chunk(inner: &mut impl io::Write, chunk: &Chunk, state: &DrainState) -> io::Result<()> {
+    match chunk {
+        Chunk::Session(bytes) => inner.write_all(bytes)?,
+        Chunk::Frame(bytes) => {
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() && !state.frames_abandoned.load(Ordering::Acquire) {
+                let (slice, later) = rest.split_at(frame_slice_len(rest));
+                inner.write_all(slice)?;
+                rest = later;
+            }
+        }
+    }
+    inner.flush()
+}
+
 /// Body of the dedicated terminal-output writer thread: writes each queued chunk, in order, with
 /// ordinary blocking I/O however slowly the terminal absorbs it. Decrements `pending` once for
-/// the chunk just received, whether it was written successfully or discarded on the failure path
+/// the chunk just received, whether it was written, given up, or discarded on the failure path
 /// below, so the count always matches exactly how many handed-over chunks have not yet been
 /// accounted for.
-fn run_frame_writer(mut inner: impl io::Write, receiver: &Receiver<Vec<u8>>, state: &DrainState) {
+fn run_frame_writer(mut inner: impl io::Write, receiver: &Receiver<Chunk>, state: &DrainState) {
     while let Ok(chunk) = receiver.recv() {
-        let result = inner.write_all(&chunk).and_then(|()| inner.flush());
+        let result = write_chunk(&mut inner, &chunk, state);
         if let Err(error) = result {
             let mut failure = state
                 .failure
@@ -560,10 +643,13 @@ fn write_restore_directly(sink: &FrameSink, buffer: &[u8]) -> io::Result<()> {
 }
 
 /// Restores the terminal (reset colours, show the cursor, leave the alternate screen, and
-/// re-enable line wrap and mouse reporting as needed). Ordered after every frame byte produced so
-/// far by handing the sequence to the same writer thread and channel frames go through, so it can
-/// never be written before or interleaved with them, including when the program exits during a
-/// slow drain.
+/// re-enable line wrap and mouse reporting as needed). The sequence goes to the same writer thread
+/// and channel frames go through, so it can never be written before or interleaved with frame
+/// bytes, including when the program exits during a slow drain.
+///
+/// Frame bytes the terminal has not taken yet are given up first ([`FrameSink::abandon_frames`]):
+/// this leaves the screen they would be drawn on, so waiting for them would only hold up the exit,
+/// by a third of a second for one full-colour frame at 150 KB/s.
 ///
 /// Two situations cannot use that ordered path, because there is nobody left able to drain it, so
 /// this writes directly instead:
@@ -579,7 +665,8 @@ fn restore_commands(sink: &FrameSink, mouse_capture: bool) -> io::Result<()> {
     if is_frame_writer_thread() {
         return write_restore_directly(sink, &buffer);
     }
-    match sink.try_enqueue(buffer) {
+    sink.abandon_frames();
+    match sink.try_enqueue(Chunk::Session(buffer)) {
         Ok(()) => {
             sink.wait_drained(RESTORE_DRAIN_BOUND);
             if let Some(error) = sink.take_failure() {
@@ -587,7 +674,7 @@ fn restore_commands(sink: &FrameSink, mouse_capture: bool) -> io::Result<()> {
             }
             Ok(())
         }
-        Err(bytes) => write_restore_directly(sink, &bytes),
+        Err(chunk) => write_restore_directly(sink, chunk.bytes()),
     }
 }
 
@@ -612,13 +699,14 @@ fn encode_enter_commands(mouse_capture: bool) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
-        DrainState, FrameSink, SplitColorWriter, encode_restore_commands, restore_commands,
-        spawn_frame_writer, unbounded,
+        Chunk, DrainState, FRAME_SLICE_BYTES, FrameSink, SplitColorWriter, encode_enter_commands,
+        encode_restore_commands, frame_slice_len, restore_commands, spawn_frame_writer, unbounded,
     };
 
     #[test]
@@ -639,15 +727,60 @@ mod tests {
     /// still be draining when restoration is requested, then inspect everything actually
     /// written, in order.
     struct BlockFirstWrite {
+        entered: mpsc::Sender<()>,
         release: mpsc::Receiver<()>,
         blocked_once: bool,
         log: Arc<Mutex<Vec<u8>>>,
+    }
+
+    /// The test's side of a [`BlockFirstWrite`].
+    struct StuckWrite {
+        /// Receives once the writer is inside its first write.
+        entered: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        log: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl BlockFirstWrite {
+        fn new() -> (Self, StuckWrite) {
+            let (entered_tx, entered) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let writer = Self {
+                entered: entered_tx,
+                release: release_rx,
+                blocked_once: false,
+                log: Arc::clone(&log),
+            };
+            let stuck = StuckWrite {
+                entered,
+                release,
+                log,
+            };
+            (writer, stuck)
+        }
+    }
+
+    impl StuckWrite {
+        fn release(&self) {
+            self.release
+                .send(())
+                .expect("the writer thread is waiting to be released");
+        }
+
+        fn written(&self) -> Vec<u8> {
+            self.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl std::io::Write for BlockFirstWrite {
         fn write_all(&mut self, buffer: &[u8]) -> std::io::Result<()> {
             if !self.blocked_once {
                 self.blocked_once = true;
+                let _ = self.entered.send(());
                 let _ = self.release.recv();
             }
             self.log
@@ -667,14 +800,8 @@ mod tests {
     }
 
     #[test]
-    fn restoration_follows_every_frame_byte_and_a_hung_writer_times_out() {
-        let log: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let (release_tx, release_rx) = mpsc::channel();
-        let writer = BlockFirstWrite {
-            release: release_rx,
-            blocked_once: false,
-            log: Arc::clone(&log),
-        };
+    fn a_session_sequence_follows_every_frame_byte_and_a_hung_writer_times_out() {
+        let (writer, stuck) = BlockFirstWrite::new();
         let (mut frame_writer, sink) =
             spawn_frame_writer(writer, Vec::new()).expect("the writer thread should spawn");
         assert!(
@@ -696,27 +823,137 @@ mod tests {
         assert!(!sink.previous_frame_drained());
         assert!(!sink.wait_drained(Duration::from_millis(50)));
 
-        // Restoration is requested while the frame is still draining (exiting during a slow
-        // drain). It must queue behind the frame's bytes, never race ahead of them.
-        sink.enqueue(b"RESTORE".to_vec())
-            .expect("enqueuing restoration never blocks");
+        // A session sequence is handed over while the frame is still draining. It must queue
+        // behind the frame's bytes, never race ahead of them.
+        sink.enqueue(b"SESSION".to_vec())
+            .expect("enqueuing a session sequence never blocks");
 
-        release_tx
-            .send(())
-            .expect("the writer thread is waiting to be released");
+        stuck.release();
         assert!(
             sink.wait_drained(Duration::from_secs(5)),
             "the writer thread should catch up once released"
         );
 
-        let written = log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let written = stuck.written();
         assert_eq!(
-            written, b"FRAMERESTORE",
-            "no frame bytes after the restore sequence"
+            written, b"FRAMESESSION",
+            "no frame bytes after the session sequence"
         );
+    }
+
+    /// Restores the terminal on another thread once the writer is stuck in its first write, and
+    /// lets that write go only once the frames have been given up, so what is written afterwards
+    /// does not depend on timing: a writer thread that started late would otherwise find the
+    /// frames given up before it wrote any of them. Returns everything the terminal received.
+    fn restore_behind_a_stuck_write(sink: &FrameSink, stuck: &StuckWrite) -> Vec<u8> {
+        stuck
+            .entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the writer thread should begin its first write");
+        let restoring = {
+            let sink = sink.clone();
+            std::thread::spawn(move || restore_commands(&sink, false))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sink.state.frames_abandoned.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "restoration should give up the frames"
+            );
+            std::thread::yield_now();
+        }
+        stuck.release();
+        restoring
+            .join()
+            .expect("restoring should not panic")
+            .expect("restoring should not fail");
+        assert!(
+            sink.previous_frame_drained(),
+            "every chunk is accounted for, written or not"
+        );
+        stuck.written()
+    }
+
+    /// A quit on a slow terminal used to wait for every frame byte still queued. Restoration now
+    /// gives them up: the write under way ends, and then comes the restoration sequence, not the
+    /// rest of that frame, a later frame, or the mark that says a frame is on the screen.
+    #[test]
+    fn restoration_gives_up_the_frames_the_terminal_has_not_taken() {
+        let (writer, stuck) = BlockFirstWrite::new();
+        let (mut frame_writer, sink) =
+            spawn_frame_writer(writer, Vec::new()).expect("the writer thread should spawn");
+        let frame = "\x1b[38;2;48;192;149m▀▀".repeat(1_000).into_bytes();
+        let first_slice = frame_slice_len(&frame);
+        assert!(first_slice < frame.len(), "the frame takes several writes");
+        for _ in 0..2 {
+            frame_writer
+                .write_all(&frame)
+                .expect("buffering never blocks");
+            frame_writer
+                .flush()
+                .expect("handing a frame off never blocks");
+            sink.enqueue_frame(b"MARK".to_vec())
+                .expect("enqueuing never blocks");
+        }
+
+        let written = restore_behind_a_stuck_write(&sink, &stuck);
+
+        let restoration =
+            encode_restore_commands(false).expect("encoding the restore sequence should not fail");
+        assert_eq!(written, [&frame[..first_slice], &restoration].concat());
+    }
+
+    /// The sequence that enters the alternate screen is not a frame: without it, restoration would
+    /// leave a screen the terminal never entered.
+    #[test]
+    fn restoration_never_gives_up_the_entry_sequence() {
+        let (writer, stuck) = BlockFirstWrite::new();
+        let (_frame_writer, sink) =
+            spawn_frame_writer(writer, Vec::new()).expect("the writer thread should spawn");
+        sink.enqueue(b"STUCK".to_vec())
+            .expect("enqueuing never blocks");
+        let entry = encode_enter_commands(false).expect("encoding should not fail");
+        sink.enqueue(entry.clone()).expect("enqueuing never blocks");
+        sink.enqueue_frame(b"FRAME".to_vec())
+            .expect("enqueuing never blocks");
+
+        let written = restore_behind_a_stuck_write(&sink, &stuck);
+
+        let restoration =
+            encode_restore_commands(false).expect("encoding the restore sequence should not fail");
+        assert_eq!(written, [&b"STUCK"[..], &entry, &restoration].concat());
+    }
+
+    /// A frame can be given up between any two of its slices, so each must end where the terminal
+    /// is between commands and between characters: right before an escape sequence.
+    #[test]
+    fn a_frame_is_cut_only_right_before_an_escape_sequence() {
+        let plain_run = "▀".repeat(FRAME_SLICE_BYTES);
+        let frame = [
+            "\x1b[38;2;48;192;149m▀▀".repeat(700),
+            format!("\x1b[0m{plain_run}"),
+            "\x1b[1;1Hend".to_string(),
+        ]
+        .concat()
+        .into_bytes();
+
+        let mut slices = Vec::new();
+        let mut rest = frame.as_slice();
+        while !rest.is_empty() {
+            let (slice, later) = rest.split_at(frame_slice_len(rest));
+            slices.push(slice);
+            rest = later;
+        }
+
+        assert_eq!(slices.concat(), frame, "slicing loses nothing");
+        assert!(slices.len() > 3, "{} slices", slices.len());
+        for slice in &slices {
+            assert_eq!(slice[0], 0x1b, "every slice begins an escape sequence");
+            assert!(
+                slice.len() <= FRAME_SLICE_BYTES || slice.ends_with("▀".as_bytes()),
+                "only a run with no escape sequence in it makes a slice longer"
+            );
+        }
     }
 
     /// A writer that appends everything written to a shared log, so a test can inspect it after
@@ -742,13 +979,7 @@ mod tests {
 
     #[test]
     fn pending_count_tracks_multiple_queued_chunks_against_a_blocked_writer() {
-        let log: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let (release_tx, release_rx) = mpsc::channel();
-        let writer = BlockFirstWrite {
-            release: release_rx,
-            blocked_once: false,
-            log: Arc::clone(&log),
-        };
+        let (writer, stuck) = BlockFirstWrite::new();
         let (mut frame_writer, sink) =
             spawn_frame_writer(writer, Vec::new()).expect("the writer thread should spawn");
 
@@ -770,18 +1001,13 @@ mod tests {
             "three chunks are queued and at most one has even started writing"
         );
 
-        release_tx
-            .send(())
-            .expect("the writer thread is waiting to be released");
+        stuck.release();
         assert!(
             sink.wait_drained(Duration::from_secs(5)),
             "the writer thread should catch up on all three chunks once released"
         );
 
-        let written = log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let written = stuck.written();
         assert_eq!(
             written, b"ABC",
             "every queued chunk should be written, in order"
@@ -793,7 +1019,7 @@ mod tests {
         // An unbounded channel whose receiver is already dropped simulates the writer thread
         // having already exited entirely (for example, it panicked and fully unwound): nothing
         // will ever read from `chunks` again, so enqueuing onto it must fail.
-        let (chunks, receiver) = unbounded::<Vec<u8>>();
+        let (chunks, receiver) = unbounded::<Chunk>();
         drop(receiver);
         let direct_log: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = FrameSink {
