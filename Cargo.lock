@@ -299,7 +299,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -829,7 +829,7 @@ dependencies = [
  "sysinfo",
  "tachyonfx",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.29",
  "toml",
  "unicode-segmentation",
  "unicode-width",
@@ -853,7 +853,7 @@ dependencies = [
  "shell-words",
  "sysinfo",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.29",
  "toml",
  "vt100",
 ]
@@ -1256,7 +1256,7 @@ checksum = "72f14c90e40a6133f4805b83542a7ed7364f56070b447f56e7f4e90297122209"
 dependencies = [
  "hashbrown",
  "portable-atomic",
- "thiserror 2.0.21",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -1763,7 +1763,7 @@ dependencies = [
  "palette",
  "serde",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 2.0.29",
  "unicode-segmentation",
  "unicode-truncate",
  "unicode-width",
@@ -1826,7 +1826,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.21",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -2210,7 +2210,7 @@ dependencies = [
  "compact_str 0.10.0",
  "micromath",
  "ratatui-core",
- "thiserror 2.0.21",
+ "thiserror 2.0.29",
  "unicode-width",
 ]
 
@@ -2249,11 +2249,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c1dfcc3ba68cfafb6c61ba4d65260ba1bc77fc3491e9f6f29de85a9f48131259"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.29",
 ]
 
 [[package]]
@@ -2269,13 +2269,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "eadf10195abdb4749cc4199321ffc9da4ec62c481aa6d067817aa9ae5b730a15"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
