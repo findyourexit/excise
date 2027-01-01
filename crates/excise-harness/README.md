@@ -889,6 +889,15 @@ run summary use the same names.
 Timing values are only evidence when compared in paired, interleaved runs; see
 [Output documents](#output-documents).
 
+**Records.** The event file (`events.jsonl`) and the recording (`session.cast`) are written while the
+run is timed: the first by the program, from the loop that draws frames, the second by the harness,
+from the loop that reads them. On a disk, a write of a few bytes waits when the file system's journal
+is full, and generating and deleting fixtures of tens of thousands of files fills it: for up to
+350 ms on a GitHub-hosted Linux runner. Either loop then stands still, and the run measures a stall
+the program does not have without its event file. So on Linux both go to a private directory
+(`xh-records-*`) in `/dev/shm`, which is in memory, when that has 1 GiB free. Elsewhere, and where it
+has not, they go to the work directory. The directory is removed when the run ends.
+
 **Failure bundles.** A failed run leaves a directory with `failure.json` (the `harness-failure`
 document), `session.cast`, `screen.txt`, `events.jsonl`, and `repro.txt`, which gives the exact
 `excise` invocation and environment.
@@ -934,7 +943,8 @@ longer than its budget on the reference machine (see [Quick-tier time](#quick-ti
 - `--timing-informational` reports a missed latency budget as a warning instead of failing the run
   (see [Budgets](#budgets)); a scenario that is expected to fail keeps its strict verdict. It
   composes with `--latency-scale`: a warning is a miss of the scaled limit.
-- `--keep-fixture` keeps each run's fixture and scratch area and prints where they are.
+- `--keep-fixture` keeps each run's fixture and scratch area, with the event file and the recording
+  in it, and prints where they are.
 - The summary is `target/excise-e2e/<run-id>/summary.json`, a `harness-summary` document, and
   `target/excise-e2e/latest` points at the newest run (a symbolic link, or on Windows a text file).
   Failure bundles sit beside it, one directory per failed run.
