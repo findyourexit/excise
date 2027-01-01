@@ -11,6 +11,13 @@ platforms = ["linux", "macos"]
 cols = 120
 rows = 40
 
+# Applying a filter, and replacing the map under one, reads every entry of the map on the loop that
+# reads keys, so this map cannot hold the default 50 ms. On the Linux nightly the slowest key took
+# 206 to 275 ms while that pass decoded every entry, and 68 to 89 ms once it decoded only the ones
+# whose name can match.
+[budgets]
+input_to_frame_p99_ms = 150
+
 [[steps]]
 step = "wait_header"
 state = "complete"
@@ -113,6 +120,12 @@ not_contains = ["Waiting for map", "updating the map", "Deletion queued"]
 step = "expect_fs"
 present = ["keep-a.bin", "docs/keep-0.txt"]
 absent = ["queue-a", "queue-b", "queue-c", "queue-d"]
+
+# Every filter has been applied and every map has landed, so the slowest key is among the samples.
+[[steps]]
+step = "expect_budget"
+budget = "input_to_frame_p99_ms"
+metric = "input_to_frame_p99_ms"
 
 [[steps]]
 step = "quit"
