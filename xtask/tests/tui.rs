@@ -514,7 +514,12 @@ fn a_session_runs_from_open_to_close_and_leaves_nothing() {
     assert_eq!(opened.at("/result/profile"), "default");
     assert_eq!(*opened.at("/result/size"), json!({"cols": 120, "rows": 40}));
     assert_eq!(opened.at("/result/screen/modes/alternate_screen"), true);
-    assert_eq!(opened.event_kinds("/result/events/records"), ["hello"]);
+    // `open` returns once the first frame is on the screen, and a small scan can be over by then.
+    let reported = opened.event_kinds("/result/events/records");
+    assert!(
+        reported == ["hello"] || reported == ["hello", "scan_complete"],
+        "{reported:?}"
+    );
     for entry in ["photos", "music", "readme.txt"] {
         assert!(
             session.root.join(entry).exists(),
