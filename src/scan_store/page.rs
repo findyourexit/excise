@@ -2613,6 +2613,36 @@ mod tests {
         );
     }
 
+    /// The database is what meets the limit, so the explanation has to come back through it: the
+    /// user is told which limit was reached and which option raises it.
+    #[test]
+    fn an_index_that_outgrows_its_storage_names_the_limit_and_the_option_that_raises_it() {
+        let storage = TemporaryStorage::scan_store_with_limit_bytes(512 * 1024);
+        let database =
+            create_page_index_database(&storage, None).expect("an empty index should fit");
+
+        let error = (0..64)
+            .find_map(|batch| {
+                let mut observations = (0..PAGE_INDEX_BATCH)
+                    .map(|entry| {
+                        let name = format!("batch-{batch:02}-entry-{entry:04}");
+                        path_observation(&name, PathEntryKind::File, 1)
+                    })
+                    .collect();
+                flush_path_batch(&database, &mut observations).err()
+            })
+            .expect("65,536 entries should not fit in 512 KiB");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("scan store capacity exhausted")
+                && message.contains("increase --scan-store-mib"),
+            "{message}"
+        );
+        drop(database);
+        assert_eq!(storage.used(), 0);
+    }
+
     /// The metric-ordered index is one pass over every fact of the scan, and it reads no run, so
     /// no block read ends it when the session stops: it has to check for itself.
     #[test]
