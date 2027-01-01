@@ -4468,13 +4468,14 @@ mod runs {
     fn a_scan_whose_report_grows_past_its_cap_is_killed_with_its_process_group_and_the_log_says_so()
     {
         let world = World::new();
-        // The scan writes four mebibytes to its report (the fourth argument) and then hangs, with
-        // a child in its process group.
+        // The scan starts a child in its process group, writes four mebibytes to its report (the
+        // fourth argument), and then hangs. The child comes first, because the scan can be killed
+        // as soon as its report passes the cap, and by then the child must be on record.
         let binary = world.script(&format!(
             "if [ \"$1\" = --format ]; then\n\
-             head -c 4194304 /dev/zero > \"$4\"\n\
              '{}' 600 &\n\
              echo $! >> '{}'\n\
+             head -c 4194304 /dev/zero > \"$4\"\n\
              wait\n\
              fi\n\
              exit 0\n",
