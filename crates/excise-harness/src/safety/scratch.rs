@@ -23,6 +23,9 @@ const PRIVATE_FILE: u32 = 0o600;
 /// the user's real configuration directory.
 const EMPTY_CONFIG: &str = "version = 1\n";
 
+/// The name of the event file.
+const EVENTS: &str = "events.jsonl";
+
 /// A scratch area could not be created or inspected.
 #[derive(Debug, Error)]
 #[error("scratch area `{}`: {source}", path.display())]
@@ -49,7 +52,8 @@ impl ScratchError {
 ///   cwd/                the working directory: exports land here, so nothing may be
 ///   store/              EXCISE_SCAN_STORE_DIR: nothing may be left here after an exit
 ///   tmp/                TMPDIR: nothing may be left here
-///   events.jsonl        EXCISE_TEST_EVENTS: created by `excise`, never by the harness
+///   events.jsonl        EXCISE_TEST_EVENTS: created by `excise`, never by the harness; elsewhere
+///                       after [`Scratch::put_events_in`]
 ///   scan-report.json    `--output` of a headless run: created by `excise`, never by the harness
 /// ```
 ///
@@ -62,6 +66,7 @@ impl ScratchError {
 pub struct Scratch {
     dir: Option<TempDir>,
     root: PathBuf,
+    events: PathBuf,
     kept: bool,
 }
 
@@ -88,6 +93,7 @@ impl Scratch {
         let root = dir.path().to_path_buf();
         let scratch = Self {
             dir: Some(dir),
+            events: root.join(EVENTS),
             root,
             kept: false,
         };
@@ -155,7 +161,13 @@ impl Scratch {
     /// The `EXCISE_TEST_EVENTS` file. It does not exist until `excise` creates it.
     #[must_use]
     pub fn events(&self) -> PathBuf {
-        self.root.join("events.jsonl")
+        self.events.clone()
+    }
+
+    /// Moves the place of the event file to `directory`, which must exist and outlive the run.
+    /// Called before the environment of the run is made from this area.
+    pub fn put_events_in(&mut self, directory: &Path) {
+        self.events = directory.join(EVENTS);
     }
 
     /// The `--output` file of a headless run. It does not exist until `excise` creates it.

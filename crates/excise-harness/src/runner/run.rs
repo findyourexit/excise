@@ -25,6 +25,7 @@ use super::{
     outcome::{RunError, StepFailure, Stop},
     plan::prepare,
     verdict::{Outcome, verdict},
+    work::record_dir,
 };
 
 /// How long the output of a killed program is read for the failure bundle.
@@ -43,7 +44,8 @@ pub struct RunRequest<'a> {
     /// An already-materialized fixture root. The runner refuses a root without the ownership
     /// marker.
     pub fixture_root: &'a Path,
-    /// The existing directory the scratch area and the recording are created in.
+    /// The existing directory the scratch area is created in, and the event file and the recording
+    /// too where they are not kept in memory (`record_dir`).
     pub work_dir: &'a Path,
     /// Overrides `EXCISE_SCAN_STORE_DIR` to a path outside the scratch area, for a scenario
     /// that points the scan store at an attached volume. The runner creates the directory before
@@ -56,7 +58,8 @@ pub struct RunRequest<'a> {
     pub repro_command: &'a str,
     /// The seed the fixture was generated from, for the failure document.
     pub fixture_seed: u64,
-    /// Keeps the scratch area on disk instead of deleting it.
+    /// Keeps the scratch area on disk instead of deleting it, with the event file and the
+    /// recording in it.
     pub keep_scratch: bool,
     /// The factor the scenario's latency budgets are multiplied by: a run on a loaded or hosted
     /// machine can hold them to twice their strict value, and a run anywhere else holds them to
@@ -170,15 +173,12 @@ fn execute(request: &RunRequest<'_>, report: &mut RunReport) -> Result<(), RunEr
     report.fixture_digest = baseline.digest();
 
     let mut scratch = Scratch::create(request.work_dir)?;
-    let recording = tempfile::Builder::new()
-        .prefix("xh-cast-")
-        .suffix(".cast")
-        .tempfile_in(request.work_dir)
-        .map_err(|source| RunError::Io {
-            context: "cannot create the recording file",
-            source,
-        })?
-        .into_temp_path();
+    let records = record_dir(request.work_dir).map_err(|source| RunError::Io {
+        context: "cannot create the directory of the records",
+        source,
+    })?;
+    scratch.put_events_in(records.path());
+    let recording = records.path().join("session.cast");
 
     let settings = ProfileSettings::for_profile(request.profile);
     let mut spec = SpawnSpec {
@@ -189,7 +189,7 @@ fn execute(request: &RunRequest<'_>, report: &mut RunReport) -> Result<(), RunEr
         cols: settings.cols.unwrap_or(scenario.terminal.cols),
         rows: scenario.terminal.rows,
         drain_bytes_per_sec: scenario.terminal.drain_bytes_per_sec,
-        recording: Some(recording.to_path_buf()),
+        recording: Some(recording.clone()),
         title: Some(format!("{} ({})", scenario.name, request.profile)),
     };
     let cgroup_wrapped = apply_cgroup_wrap(scenario, request.profile, &mut spec)?;
@@ -251,8 +251,14 @@ fn execute(request: &RunRequest<'_>, report: &mut RunReport) -> Result<(), RunEr
     }
     drop(executor);
     if request.keep_scratch {
-        report.kept_scratch = Some(scratch.keep());
-        let _ = recording.keep();
+        let kept = scratch.keep();
+        for record in [&scratch.events(), &recording] {
+            if let Some(name) = record.file_name() {
+                // A program that never started wrote no events.
+                let _ = fs::copy(record, kept.join(name));
+            }
+        }
+        report.kept_scratch = Some(kept);
     }
     Ok(())
 }
