@@ -11,7 +11,7 @@ clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
 cargo_metadata = "0.23.1"
 flate2 = "1.1.11"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 jsonschema = { version = "0.61.0", default-features = false }
 sha2 = "0.11.1"
 tar = "0.4.46"
