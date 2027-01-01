@@ -339,6 +339,14 @@ The man page and shell completions come from the Clap command definition. Commit
 
 The `fuzz` package is intentionally outside the main workspace. `cargo verify` and hosted fuzzing use the same toolchain selector from `xtask`. Update only `FUZZ_TOOLCHAIN` when changing the pinned nightly.
 
+The package has a lockfile of its own, `fuzz/Cargo.lock`, and it depends on `excise`, so a changed requirement in the root `Cargo.toml` makes that lockfile stale and the pull-request fuzz check fails. After you change a dependency, run this from the repository root and commit the result:
+
+```console
+bash .github/scripts/update-fuzz-lockfile.sh
+```
+
+It takes the versions from the root `Cargo.lock` and refuses any that neither lockfile had, so it never brings in a release that the change itself did not. On Renovate's pull requests `fuzz-lockfile.yml` does this for you (see [Continuous integration tiers](#continuous-integration-tiers)).
+
 ```console
 fuzz_toolchain="$(cargo run --quiet --locked --package xtask -- fuzz-toolchain)"
 cargo "+$fuzz_toolchain" fuzz list
@@ -758,6 +766,7 @@ The validation harness runs on a fixed cadence in four places. `ci.yml` (Native 
 |---|---|---|---|
 | Pull request | Every pull request and every push to `main` (`ci.yml`) | Linux, macOS, and Windows, in each native job after the dependency policy check | `cargo xtask e2e --quick --latency-scale 2`; then, on Linux and macOS, the full-tier scenarios named in the job's `pr_scenarios` matrix entry at the same scale: a file deleted during the first scan, latency under deletion and scan load, idle, descriptor and scan-store budgets, signals, and the 250,000-entry memory budget (Linux also deletes a folder during the first scan, deletes a file from a completed 250,000-entry map and checks that the screen leaves it out, and exports the deletion history after a 65,111-entry deletion; macOS also runs the selection-drift scenario). Fixtures never exceed 250,000 entries. On macOS both commands also take `--timing-informational`: timing is reported there and not gated (below). |
 | Fuzz compile | Every pull request (`pr-fuzz.yml`) | Linux | `cargo +nightly-2026-08-18 check --manifest-path fuzz/Cargo.toml --bins --locked`, so an API change cannot break a fuzz target unnoticed, then one bounded fuzz run |
+| Fuzz lockfile | A pull request of Renovate that changes a Rust dependency (`fuzz-lockfile.yml`) | Linux | `.github/scripts/update-fuzz-lockfile.sh`. If `fuzz/Cargo.lock` changes, the job pushes it to the branch as one more commit. GitHub holds the checks of that commit until someone with write access selects **Approve workflows to run** on the pull request, which cannot be merged before then |
 | Nightly | Every night and on demand (`nightly.yml`) | Linux | `e2e --nightly` at the strict budgets with `EXCISE_HARNESS_CGROUP=1` (the one-million-entry scenario runs under the memory cap, and a check fails the job if it was skipped), `compare --nightly`, `headless --full` and `headless --fixture tiny-files-1m --repeat 0` under the cap, the privileged volume steps (`EXCISE_HARNESS_PRIVILEGED=1`: `e2e --scenario scan-store-quota` and `headless --class volumes`), and a 30-minute run of the `deletion_lifecycle` fuzz target on the pinned nightly toolchain (`-max_total_time=1800`; a failed run keeps its crash from `fuzz/artifacts`) |
 | Nightly | Same | Windows | `e2e --full`, the lifecycle tier without the scenarios that have a `delete` step or press Backspace themselves, which the pseudo-terminal runner skips there (below) |
 | Nightly | Same | macOS | `e2e --nightly --timing-informational`, `compare --nightly --timing-informational`, and `headless --full --timing-informational`: the lifecycle tier and the performance checks, with timing reported and not gated (below) |

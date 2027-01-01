@@ -1,0 +1,71 @@
+name: Fuzz lockfile
+
+# Renovate updates the root `Cargo.lock` and never `fuzz/Cargo.lock`, which goes stale with it, so
+# the fuzz check of nearly every Rust update would fail. This workflow updates it on Renovate's own
+# branches, as one more commit. `.github/scripts/update-fuzz-lockfile.sh` says which versions it
+# may choose: only those that one of the two lockfiles already has.
+#
+# Renovate goes on maintaining the branch, because `.github/renovate.json5` tells it to ignore this
+# commit's author. When it rebuilds the branch the commit goes with it, and this workflow runs again.
+#
+# Trust. It runs only for a pull request that Renovate opened from a branch of this repository. Its
+# token can push, and reaches only the last step: the checkout does not keep it, and the step that
+# runs Cargo resolves versions and runs no code of any package.
+#
+# Checks. GitHub holds the checks of a commit that is pushed with the workflow's token until someone
+# with write access selects "Approve workflows to run" on the pull request, and until then the
+# pull request cannot be merged. Starting them from here would not help: a run that is dispatched
+# never satisfies a required check. Only a key or an app that can push to this repository would
+# avoid the click, and this workflow is not worth keeping such a credential for.
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "fuzz/Cargo.toml"
+
+permissions: {}
+
+concurrency:
+  group: fuzz-lockfile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update:
+    name: Update fuzz/Cargo.lock
+    if: >-
+      github.event.pull_request.user.login == 'renovate[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # pushes the lockfile to the pull request's branch, in the last step only
+    steps:
+      - name: Check out the pull request's branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install minimum supported Rust 1.98.0
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup override set 1.98.0
+      - name: Update the lockfile
+        run: bash .github/scripts/update-fuzz-lockfile.sh
+      # If Renovate has rebuilt the branch meanwhile, the push is refused, and the run for the new
+      # commit does the work.
+      - name: Push it to the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if git diff --quiet -- fuzz/Cargo.lock; then
+            echo 'fuzz/Cargo.lock is already current.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit --quiet --message 'chore(deps): update the fuzz lockfile' -- fuzz/Cargo.lock
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$HEAD_REF"

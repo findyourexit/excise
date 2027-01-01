@@ -4,6 +4,8 @@
   "enabledManagers": ["cargo", "github-actions", "pip-compile"],
   "automerge": false,
   "dependencyDashboard": false,
+  // The commits of fuzz-lockfile.yml: without this, Renovate stops updating a branch that has one.
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
   "minimumReleaseAge": "7 days",
   "prConcurrentLimit": 2,
   "prHourlyLimit": 1,
