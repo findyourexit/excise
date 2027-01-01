@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -17,7 +18,8 @@ use super::identity_observation::{
     decode_identity_observation,
 };
 use super::path_key::{
-    PathKeyError, append_path_component_key, decode_path_key, encode_path_key_into,
+    PathKeyError, append_path_component_key, decode_path_key, decode_path_key_to_path,
+    encode_path_key_into,
 };
 use super::path_observation::{
     PathObservationCodecError, PathObservationRunError, decode_path_observation,
@@ -698,7 +700,6 @@ impl PublishedGeneration {
     pub(crate) fn filtered_page(
         &self,
         request: PageRequest,
-        root_path: &Path,
         filter: &FilterPattern,
         filter_root: &RelativePath,
     ) -> Result<ScanPage, ScanPageError> {
@@ -709,15 +710,8 @@ impl PublishedGeneration {
                 &request.folder,
             )?);
         };
-        let filter_base = root_path.join(filter_root.to_path_buf());
-        let (entries, next_after) = read_filtered_page_entries(
-            self.child_query_run(),
-            &request,
-            root_path,
-            &filter_base,
-            filter,
-            filter_root,
-        )?;
+        let (entries, next_after) =
+            read_filtered_page_entries(self.child_query_run(), &request, filter, filter_root)?;
         let mut folder_metrics = header.metrics;
         let mut root_metrics = self.root_page_metrics();
         if self.unrecorded_path_count() > 0 {
@@ -1741,22 +1735,70 @@ fn read_page_entries(
     }
     Ok((entries, None))
 }
+
+/// The key a literal filter compares with: of the entry's name, or of its whole path below the
+/// filter's folder when the filter names a path.
+enum LiteralKey {
+    Name(Vec<u8>),
+    Path(Vec<u8>),
+}
+
+impl LiteralKey {
+    /// `None` when stored keys cannot rule an entry out: for a glob, and for a literal with a
+    /// backslash. A filter is compared with the displayed path, and every character the display
+    /// changes is shown with a backslash, so a literal without one matches only what is stored
+    /// exactly as it was typed.
+    fn new(filter: &FilterPattern) -> Option<Self> {
+        let raw = filter.raw();
+        if filter.is_glob() || raw.contains('\\') {
+            return None;
+        }
+        let mut key = Vec::new();
+        for component in raw.split('/') {
+            append_path_component_key(OsStr::new(component), &mut key).ok()?;
+        }
+        Some(if raw.contains('/') {
+            Self::Path(key)
+        } else {
+            Self::Name(key)
+        })
+    }
+
+    fn may_match(
+        &self,
+        path_key: &[u8],
+        parent_key_bytes: usize,
+        filter_root_bytes: usize,
+    ) -> bool {
+        match self {
+            Self::Name(name) => path_key.get(parent_key_bytes..) == Some(name.as_slice()),
+            Self::Path(path) => path_key.get(filter_root_bytes..) == Some(path.as_slice()),
+        }
+    }
+}
+
+/// Walks every record below the folder, on the main loop, so an entry costs as little as it can:
+/// it is ruled out by its stored key where that is enough, and only a match is decoded.
 fn read_filtered_page_entries(
     run: &SealedRun,
     request: &PageRequest,
-    root_path: &Path,
-    filter_base: &Path,
     filter: &FilterPattern,
     filter_root: &RelativePath,
 ) -> Result<(Vec<ScanPageEntry>, Option<PageCursor>), ScanPageError> {
     let mut folder_key = Vec::new();
     encode_path_key_into(&request.folder, &mut folder_key)?;
+    let mut filter_root_key = Vec::new();
+    encode_path_key_into(filter_root, &mut filter_root_key)?;
+    let literal = LiteralKey::new(filter);
     let mut lower_bound = Vec::new();
     page_entry_prefix_from_encoded(&folder_key, &mut lower_bound);
     let mut reader = run.range_reader(&lower_bound)?;
     let mut key = Vec::new();
     let mut value = Vec::new();
     let mut path_key = Vec::new();
+    // The child of the folder that the last match is or lies below. Another match below it
+    // changes nothing: the page has the child already, or has no place for it.
+    let mut settled_child_key = Vec::new();
     let mut candidates: Vec<ScanPageEntry> = Vec::with_capacity(request.limit.saturating_add(1));
     while reader.next_record_into(&mut key, &mut value)? {
         if key < lower_bound {
@@ -1768,17 +1810,27 @@ fn read_filtered_page_entries(
         if value.first() == Some(&PAGE_HEADER_VERSION) {
             continue;
         }
+        if !settled_child_key.is_empty() && key.starts_with(&settled_child_key) {
+            continue;
+        }
         let parent_key_bytes = stored_entry_parent_key_bytes(&value)?;
         child_path_key_from_record(&key, parent_key_bytes, &mut path_key)?;
+        let Some(relative_key) = path_key.strip_prefix(filter_root_key.as_slice()) else {
+            continue;
+        };
+        let parent_key_bytes =
+            usize::try_from(parent_key_bytes).map_err(|_| PageRecordError::Malformed)?;
+        if literal.as_ref().is_some_and(|literal| {
+            !literal.may_match(&path_key, parent_key_bytes, filter_root_key.len())
+        }) {
+            continue;
+        }
+        if !filter.matches_path(&decode_path_key_to_path(relative_key)?, Path::new("")) {
+            continue;
+        }
         let entry = decode_stored_entry(&path_key, &value)?.into_page_entry();
-        if !entry.path.starts_with(&request.folder) || !entry.path.starts_with(filter_root) {
-            continue;
-        }
-        let display_path = root_path.join(entry.path.to_path_buf());
-        if !filter.matches_path(&display_path, filter_base) {
-            continue;
-        }
         let child = direct_child_under(&request.folder, &entry.path)?;
+        encode_path_key_into(&child, &mut settled_child_key)?;
         let candidate = if child == entry.path {
             entry
         } else {
@@ -1793,16 +1845,13 @@ fn read_filtered_page_entries(
         {
             continue;
         }
-        if candidates
-            .iter()
-            .any(|existing| existing.path == candidate.path)
+        // The order is total and ends with the path, so only the same child compares equal.
+        if let Err(position) =
+            candidates.binary_search_by(|existing| compare_page_entries(existing, &candidate))
+            && position <= request.limit
         {
-            continue;
-        }
-        candidates.push(candidate);
-        candidates.sort_unstable_by(compare_page_entries);
-        if candidates.len() > request.limit.saturating_add(1) {
-            let _ = candidates.pop();
+            candidates.insert(position, candidate);
+            candidates.truncate(request.limit.saturating_add(1));
         }
     }
     let next_after = (candidates.len() > request.limit)
@@ -2114,7 +2163,6 @@ mod tests {
             .expect("generation should publish")
             .filtered_page(
                 PageRequest::first(RelativePath::root(), 8),
-                Path::new("/scan"),
                 &filter,
                 &RelativePath::root(),
             )
@@ -2133,7 +2181,6 @@ mod tests {
             .expect("generation should publish")
             .filtered_page(
                 PageRequest::first(path("alpha"), 8),
-                Path::new("/scan"),
                 &filter,
                 &RelativePath::root(),
             )
@@ -2157,7 +2204,6 @@ mod tests {
             .expect("generation should publish")
             .filtered_page(
                 PageRequest::first(RelativePath::root(), 1),
-                Path::new("/scan"),
                 &filter,
                 &RelativePath::root(),
             )
@@ -2169,7 +2215,6 @@ mod tests {
             .expect("generation should publish")
             .filtered_page(
                 PageRequest::after(RelativePath::root(), after, 1),
-                Path::new("/scan"),
                 &filter,
                 &RelativePath::root(),
             )
@@ -2313,7 +2358,7 @@ mod tests {
                 Some(cursor) => PageRequest::after(path(folder), cursor, limit),
             };
             let page = published
-                .filtered_page(request, Path::new("/scan"), filter, &path(filter_root))
+                .filtered_page(request, filter, &path(filter_root))
                 .map_err(|error| error.to_string())?;
             listing.extend(listed(&page));
             after = page.next_after;
@@ -2367,6 +2412,153 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A published store with every name below every other, three deep, and its paths in order.
+    fn store_of_nested_names(names: &[std::ffi::OsString]) -> (ScanStore, Vec<RelativePath>) {
+        let mut paths = Vec::new();
+        for top in names {
+            paths.push(vec![top.clone()]);
+            for middle in names {
+                paths.push(vec![top.clone(), middle.clone()]);
+                for leaf in names {
+                    paths.push(vec![top.clone(), middle.clone(), leaf.clone()]);
+                }
+            }
+        }
+        let mut paths = paths
+            .into_iter()
+            .map(|parts| RelativePath::from_components(parts).expect("names should be relative"))
+            .collect::<Vec<_>>();
+        paths.sort();
+        let observations = paths
+            .iter()
+            .map(|path| {
+                let kind = if path.depth() < 3 {
+                    PathEntryKind::Directory
+                } else {
+                    PathEntryKind::File
+                };
+                super::super::path_reducer::PathObservation::new(
+                    path.clone(),
+                    kind,
+                    SummaryMetrics::leaf(1, ByteBounds::exact(0), ByteBounds::exact(0)),
+                    Coverage::Complete,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut store = ScanStore::new(
+            ScanGeneration::initial(),
+            TemporaryStorage::with_limit_bytes(16 * 1024 * 1024),
+        )
+        .expect("store should initialize");
+        add_path_run(&mut store, &observations);
+        store.publish().expect("generation should publish");
+        (store, paths)
+    }
+
+    /// Most entries are ruled out by their stored key and never shown to the filter. Whatever a
+    /// name holds, the page must be the one the filter picks when it is shown every path.
+    #[test]
+    fn a_filtered_page_agrees_with_the_filter_on_every_path() {
+        use std::ffi::OsString;
+
+        #[cfg(unix)]
+        let native = {
+            use std::os::unix::ffi::OsStringExt as _;
+            vec![
+                OsString::from("back\\slash"),
+                OsString::from_vec(b"bad\xff".to_vec()),
+            ]
+        };
+        #[cfg(not(unix))]
+        let native = Vec::new();
+        let names = [
+            "plain",
+            "two words",
+            "caf\u{e9}",
+            "tab\there",
+            "bidi\u{202e}name",
+            "nested",
+        ]
+        .map(OsString::from)
+        .into_iter()
+        .chain(native)
+        .collect::<Vec<_>>();
+        let (store, paths) = store_of_nested_names(&names);
+        let published = store.published().expect("generation should publish");
+
+        let mut filters = [
+            "*",
+            "**",
+            "**/plain",
+            "nested/*",
+            "**/*name*",
+            "plain/nested",
+            "plain/nested/plain",
+            "/plain",
+            "plain/",
+            "plain//nested",
+            "absent",
+            "a\\b",
+            "\\",
+            "tab\\there",
+            "tab\\there/plain",
+            "bidi\\u{202e}name",
+            "back\\\\slash",
+            "back\\slash",
+            "bad\\xff",
+            "nested/bad\\xff",
+        ]
+        .map(String::from)
+        .to_vec();
+        filters.extend(
+            names
+                .iter()
+                .filter_map(|name| name.to_str())
+                .map(String::from),
+        );
+        let root = Path::new("/scan");
+        let mut matched = 0;
+        for raw in filters {
+            let filter = FilterPattern::new(raw.clone()).expect("filter should compile");
+            for (folder, filter_root) in [
+                ("", ""),
+                ("nested", ""),
+                ("nested", "nested"),
+                ("", "nested"),
+                ("nested/plain", "nested"),
+            ] {
+                let (folder, filter_root) = (path(folder), path(filter_root));
+                let base = root.join(filter_root.to_path_buf());
+                let mut expected = paths
+                    .iter()
+                    .filter(|path| path.starts_with(&folder) && path.depth() > folder.depth())
+                    .filter(|path| path.starts_with(&filter_root))
+                    .filter(|path| filter.matches_path(&root.join(path.to_path_buf()), &base))
+                    .map(|path| direct_child_under(&folder, path).expect("the path is below"))
+                    .collect::<Vec<_>>();
+                expected.dedup();
+                matched += expected.len();
+                let page = published
+                    .filtered_page(
+                        PageRequest::first(folder.clone(), 64),
+                        &filter,
+                        &filter_root,
+                    )
+                    .expect("filtered page should load");
+                let listed = page
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    listed, expected,
+                    "{raw:?} in {folder:?} below {filter_root:?}"
+                );
+            }
+        }
+        assert!(matched > 50, "the filters should match: {matched}");
     }
 
     #[test]

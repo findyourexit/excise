@@ -1591,7 +1591,7 @@ where
                 .ok_or_else(|| AppError::Model("scan generation was not published".to_string()))?;
             match filter.as_ref() {
                 Some((pattern, filter_root)) => published
-                    .filtered_page(request, &root_path, pattern, filter_root)
+                    .filtered_page(request, pattern, filter_root)
                     .map_err(|error| AppError::Model(error.to_string()))?,
                 None => published
                     .page(request)

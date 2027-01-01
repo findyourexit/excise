@@ -10,6 +10,7 @@ Excise preserves the historical Diskonaut changelog below. Diskonaut versions an
 
 * Deletions queued behind another no longer look stuck while they wait. The next deletion starts when the map without the one before it has landed, which is a pass over every entry (seconds for a million entries), and for all of that time the tiles said only `Queued for deletion`. They now read `Waiting for map`, the selected-item panel and the header say the deletion is waiting for the map to update, and the header counts the stages the map has got through and the seconds the wait has taken, so the screen keeps moving until the map lands and the deletion starts.
 * Quitting no longer waits for a slow terminal, such as SSH over a slow link, to draw a frame that is about to disappear. That could hold up the exit by a third of a second or more.
+* Filtering a large map no longer holds up the keys and the screen for as long. Applying a filter, and every map refresh while one was on, froze the interface for about a fifth of a second with 244,000 entries, and a glob that matched all of them (`**/*`) froze it for nine seconds. A plain filter now takes about a quarter of that fifth of a second and a glob about half, and `**/*` is as quick as a plain filter.
 
 ## [1.4.1] - 2026-10-09
 
