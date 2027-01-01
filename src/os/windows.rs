@@ -320,7 +320,7 @@ pub(crate) fn remove_open_handle(file: &File) -> io::Result<()> {
         return Err(extended_error);
     }
 
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: As above, with the legacy disposition structure. This fallback
     // remains identity-bound to the already verified handle.
     let removed = unsafe {
@@ -393,7 +393,7 @@ fn mark_delete_on_close(handle: HANDLE) -> io::Result<()> {
     if !matches!(error.raw_os_error(), Some(50 | 87)) {
         return Err(error);
     }
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: as above, with the legacy disposition structure for systems that
     // do not implement FileDispositionInfoEx.
     if unsafe {
