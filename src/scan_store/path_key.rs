@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -178,6 +179,39 @@ pub(crate) fn decode_path_key(encoded: &[u8]) -> Result<RelativePath, PathKeyErr
             remaining = &remaining[length.saturating_add(1)..];
         }
         RelativePath::from_components(components).map_err(map_relative_path_error)
+    }
+}
+
+/// Decodes a key written by [`encode_path_key`] straight to a native path, for a caller that
+/// reads many keys and needs no component list.
+///
+/// # Errors
+///
+/// Returns an error for a key that does not end with a whole component, or that is invalid for
+/// this platform's native path representation.
+pub(crate) fn decode_path_key_to_path(encoded: &[u8]) -> Result<PathBuf, PathKeyError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let Some((&terminator, path)) = encoded.split_last() else {
+            return Ok(PathBuf::new());
+        };
+        if terminator != 0 {
+            return Err(PathKeyError::Malformed);
+        }
+        let mut path = path.to_vec();
+        for byte in &mut path {
+            if *byte == 0 {
+                *byte = b'/';
+            }
+        }
+        Ok(PathBuf::from(OsString::from_vec(path)))
+    }
+
+    #[cfg(not(unix))]
+    {
+        decode_path_key(encoded).map(|path| path.to_path_buf())
     }
 }
 
