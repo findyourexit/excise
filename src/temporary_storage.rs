@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(unix))]
 use sysinfo::Disks;
 
-use redb::StorageBackend;
+use redb::{BackendError, StorageBackend};
 
 use crate::private_files::PrivateFiles;
 
@@ -420,7 +420,7 @@ impl BoundedFileBackend {
 }
 
 impl StorageBackend for BoundedFileBackend {
-    fn len(&self) -> io::Result<u64> {
+    fn len(&self) -> Result<u64, BackendError> {
         let file = self
             .file
             .lock()
@@ -428,7 +428,7 @@ impl StorageBackend for BoundedFileBackend {
         Ok(file.length)
     }
 
-    fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> Result<(), BackendError> {
         let mut file = self
             .file
             .lock()
@@ -450,13 +450,15 @@ impl StorageBackend for BoundedFileBackend {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "temporary storage read exceeds the bounded file",
-            ));
+            )
+            .into());
         }
         file.file.seek(SeekFrom::Start(offset))?;
-        file.file.read_exact(bytes)
+        file.file.read_exact(bytes)?;
+        Ok(())
     }
 
-    fn set_len(&self, len: u64) -> io::Result<()> {
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
         let mut file = self
             .file
             .lock()
@@ -470,16 +472,17 @@ impl StorageBackend for BoundedFileBackend {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "temporary storage database reservation does not match its file",
-            ));
+            )
+            .into());
         }
         if len > file.length {
             if let Err(error) = reservation.grow_to(len) {
                 self.note_capacity_error(&error);
-                return Err(error);
+                return Err(error.into());
             }
             if let Err(error) = file.file.set_len(len) {
                 reservation.shrink_to(file.length);
-                return Err(error);
+                return Err(error.into());
             }
         } else if len < file.length {
             file.file.set_len(len)?;
@@ -489,15 +492,16 @@ impl StorageBackend for BoundedFileBackend {
         Ok(())
     }
 
-    fn sync_data(&self) -> io::Result<()> {
+    fn sync_data(&self) -> Result<(), BackendError> {
         let file = self
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        file.file.sync_data()
+        file.file.sync_data()?;
+        Ok(())
     }
 
-    fn write(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), BackendError> {
         let mut file = self
             .file
             .lock()
@@ -519,10 +523,12 @@ impl StorageBackend for BoundedFileBackend {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "temporary storage write exceeds the reserved file length",
-            ));
+            )
+            .into());
         }
         file.file.seek(SeekFrom::Start(offset))?;
-        file.file.write_all(bytes)
+        file.file.write_all(bytes)?;
+        Ok(())
     }
 }
 
@@ -654,7 +660,7 @@ mod tests {
         let error = backend
             .set_len(1)
             .expect_err("database growth beyond its shared storage limit should fail");
-        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::StorageFull);
         assert!(capacity_exhausted.load(Ordering::Acquire));
     }
 
@@ -687,7 +693,7 @@ mod tests {
         let error = backend
             .read(1, &mut bytes)
             .expect_err("read beyond the reserved file length should fail");
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(storage.used(), 3);
 
         drop(backend);
