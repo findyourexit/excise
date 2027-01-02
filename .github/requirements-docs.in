@@ -1,4 +1,4 @@
 # Direct documentation-site dependency. The generated lockfile retains all transitive hashes.
 # Regenerate with: python -m piptools compile --generate-hashes --output-file=.github/requirements-docs.txt --strip-extras .github/requirements-docs.in
 # Add no other options: Renovate reads them from the lockfile's header and skips a file with one it does not support.
-zensical==0.1.8
+zensical==0.1.9
