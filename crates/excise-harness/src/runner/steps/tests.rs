@@ -1576,6 +1576,23 @@ fn wait_refresh_returns_once_the_map_has_caught_up_with_the_deletion() {
     assert!(run.result.is_ok(), "{:?}", run.result);
 }
 
+/// The key is pressed while the map is still owed, and its slow answer is what the metric holds,
+/// though the refresh has ended by the time it comes.
+#[test]
+fn wait_refresh_times_the_keys_it_presses_until_the_map_has_caught_up() {
+    let scenario = delete_victim_then(
+        "\n[[steps]]\nstep = \"wait_refresh\"\npress = \"down\"\ntimeout_ms = 10000\n",
+    );
+    // The program reads the three bytes of the arrow key only after its 300 ms of work.
+    let answer = format!("key\nkey\nkey\n{}", refreshed("REFRESHED", "published", 2));
+
+    let run = run_without_a_frame_window(&deletes_then(1, "", &answer), &scenario);
+
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let slowest = run.metrics["refresh_input_to_frame_max_ms"];
+    assert!(slowest >= 200.0, "{slowest}");
+}
+
 /// The control for the test above: the `delete` step returns on the frame after the report, 300 ms
 /// before the map catches up, so the screen a step reads then is the map before the refresh.
 #[test]

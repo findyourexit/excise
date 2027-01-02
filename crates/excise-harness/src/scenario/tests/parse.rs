@@ -4,10 +4,10 @@ use std::{collections::BTreeMap, collections::BTreeSet, fs};
 
 use super::{ALL_STEPS, BASE, TempDir, parse, valid};
 use crate::scenario::{
-    Budget, Comparison, ConfirmKey, DEFAULT_TIMEOUT_MS, Delete, DeleteWait, EntryKind, EventField,
-    EventKind, Expect, ExpectBudget, ExpectConfig, ExpectExit, ExpectFs, ExpectScreen, FsMutate,
-    Idle, KeyName, LoadError, Marker, Measure, MutateOp, PressKey, Profile, Quit, Region, Residue,
-    Resize, ScanState, Scenario, Select, SendSignal, Settle, Signal, Step, Terminal, Tier,
+    ArrowKey, Budget, Comparison, ConfirmKey, DEFAULT_TIMEOUT_MS, Delete, DeleteWait, EntryKind,
+    EventField, EventKind, Expect, ExpectBudget, ExpectConfig, ExpectExit, ExpectFs, ExpectScreen,
+    FsMutate, Idle, KeyName, LoadError, Marker, Measure, MutateOp, PressKey, Profile, Quit, Region,
+    Residue, Resize, ScanState, Scenario, Select, SendSignal, Settle, Signal, Step, Terminal, Tier,
     TypeText, WaitEvent, WaitFs, WaitHeader, WaitRefresh, WaitText,
 };
 
@@ -551,17 +551,35 @@ fn settle_and_quit_parse_with_and_without_a_timeout() {
 }
 
 #[test]
-fn wait_refresh_parses_with_and_without_a_timeout_and_takes_no_other_field() {
+fn wait_refresh_takes_a_timeout_and_an_arrow_key_to_press_and_no_other_field() {
     assert_eq!(
         step("step = \"wait_refresh\""),
         Step::WaitRefresh(WaitRefresh {
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            press: None,
         })
     );
     assert_eq!(
         step("step = \"wait_refresh\"\ntimeout_ms = 4"),
-        Step::WaitRefresh(WaitRefresh { timeout_ms: 4 })
+        Step::WaitRefresh(WaitRefresh {
+            timeout_ms: 4,
+            press: None,
+        })
     );
+    assert_eq!(
+        step("step = \"wait_refresh\"\npress = \"down\""),
+        Step::WaitRefresh(WaitRefresh {
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            press: Some(ArrowKey::Down),
+        })
+    );
+    // Pressed over and over while deletions run, any other key could confirm one or ask for one.
+    for key in ["y", "enter", "backspace", "esc"] {
+        let rejected = rejection(&format!(
+            "{HEAD}\n[[steps]]\nstep = \"wait_refresh\"\npress = \"{key}\"\n"
+        ));
+        assert!(rejected.contains("unknown variant"), "{rejected}");
+    }
     let rejected = rejection(&format!(
         "{HEAD}\n[[steps]]\nstep = \"wait_refresh\"\nevent = \"deletion_finished\"\n"
     ));

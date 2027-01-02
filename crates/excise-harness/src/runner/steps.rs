@@ -38,6 +38,10 @@ use super::{
 /// How long `expect_exit` reads the rest of the output after the program has exited.
 const EXIT_OUTPUT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long `wait_refresh` with `press` waits after an answer before the next press: short beside a
+/// freeze worth finding, so that one is pressed into, and long enough not to be the load itself.
+const PRESS_PAUSE: Duration = Duration::from_millis(10);
+
 /// Where the map stands after the deletions a `wait_refresh` waits for.
 enum Refresh {
     /// The map is current. The step waits for a frame after the event at `after`: the end of the
@@ -467,7 +471,12 @@ impl Executor<'_> {
     fn wait_refresh(&mut self, index: usize, step: WaitRefresh) -> Result<(), Stop> {
         let confirmed = self.intended_deletions.len();
         let deadline = Self::deadline(step.timeout_ms);
-        let waited = self.wait_until(deadline, |exec| exec.refresh_after(confirmed))?;
+        let sent_before = self.live.inputs_sent();
+        let prepared = self.prepared;
+        let waited = match &prepared[index] {
+            Prepared::Key(key) => self.press_until_refreshed(key, confirmed, deadline)?,
+            _ => self.wait_until(deadline, |exec| exec.refresh_after(confirmed))?,
+        };
         let after = match waited {
             Waited::Ready(Refresh::Settled { after }) => after,
             Waited::Ready(Refresh::Failed) => {
@@ -491,7 +500,20 @@ impl Executor<'_> {
                 ));
             }
         };
-        let shown = self.wait_for_frame_from(after + 1, deadline)?;
+        let mut shown = self.wait_for_frame_from(after + 1, deadline)?;
+        if step.press.is_some() && matches!(shown, Waited::Ready(())) {
+            // The last key may be the one that waited for the map to land.
+            shown = self.settle_until(deadline)?;
+            let slowest = self
+                .recorder
+                .input_latencies_after(self.live.events.events(), sent_before)
+                .into_iter()
+                .reduce(f64::max);
+            if let Some(slowest) = slowest {
+                self.recorder
+                    .record_metric("refresh_input_to_frame_max_ms", slowest);
+            }
+        }
         match shown {
             Waited::Ready(()) => Ok(()),
             other => Err(self.unmet(
@@ -501,6 +523,31 @@ impl Executor<'_> {
                 step.timeout_ms,
                 || self.live.events_summary(),
             )),
+        }
+    }
+
+    /// Presses `key` until the map has caught up with the `confirmed` deletions, each time
+    /// [`PRESS_PAUSE`] after the frame that answered the press before.
+    fn press_until_refreshed(
+        &mut self,
+        key: &[u8],
+        confirmed: usize,
+        deadline: Instant,
+    ) -> Result<Waited<Refresh>, RunError> {
+        loop {
+            let pause = deadline.min(Instant::now() + PRESS_PAUSE);
+            let refreshed = self.wait_until(pause, |exec| exec.refresh_after(confirmed))?;
+            if !matches!(refreshed, Waited::TimedOut) || Instant::now() >= deadline {
+                return Ok(refreshed);
+            }
+            self.send_input(key)?;
+            match self.wait_until(deadline, |exec| {
+                exec.live.frame_reflecting_inputs().map(|_| ())
+            })? {
+                Waited::Ready(()) => {}
+                Waited::TimedOut => return Ok(Waited::TimedOut),
+                Waited::Exited => return Ok(Waited::Exited),
+            }
         }
     }
 

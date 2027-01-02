@@ -31,11 +31,11 @@ use crate::scan_coordinator::{
 };
 #[cfg(test)]
 use crate::scan_store::identity_observation::IdentityObservation;
-use crate::scan_store::page::{PageCursor, PageRequest, ScanPage};
+use crate::scan_store::page::{FilteredPagePass, PageCursor, PageRequest, ScanPage};
 #[cfg(test)]
 use crate::scan_store::path_reducer::{Coverage, PathEntryKind, PathObservation, SummaryMetrics};
 use crate::scan_store::session::{
-    Publication, ScanInputRunFactory, ScanStore, ScanStoreError, SealedBatch,
+    Publication, PublishedGeneration, ScanInputRunFactory, ScanStore, ScanStoreError, SealedBatch,
 };
 use crate::scan_store::storage::ScanStoreStorage;
 use crate::scan_store::store_thread::{
@@ -83,6 +83,16 @@ const MAX_SNAPSHOT_PAGE_HISTORY: usize = 32;
 /// for those a progress line would only flash by.
 const PUBLICATION_PROGRESS_DELAY: Duration = Duration::from_millis(100);
 
+/// How long the owner loop works on the filtered page of an arriving map before it takes keys and
+/// draws again: short beside the time a key may take to show, so a map that lands while the reader
+/// types is not felt.
+const MAP_LANDING_SLICE: Duration = Duration::from_millis(8);
+
+/// How often the reader can open another view while a map waits for its filtered page. After that
+/// the page is built in one go, so that a reader who keeps moving cannot hold the map off, nor the
+/// deletions that wait for it.
+const MAX_MAP_LANDING_RESTARTS: u8 = 3;
+
 #[cfg(test)]
 thread_local! {
     /// Set on a test's thread while it compares the frames a scan draws: the scan store then stays
@@ -103,6 +113,29 @@ enum PendingPublication {
     Rebuild,
     /// A deletion's overlay: the map without `prefix`.
     Overlay { prefix: RelativePath },
+}
+
+/// A deletion's map that has arrived while a filter is on, and waits for the filtered page to show
+/// it with. Building that page reads every entry below the folder on screen, which is longer than
+/// the interface may stand still for a large map, so the owner loop does it a slice at a time and
+/// swaps in the map and its page together. Until then the publication stays the oldest outstanding
+/// ([`App::publications`]): whatever waits for the map goes on waiting, and the reader goes on
+/// using the map they have, as they did while the store thread was building this one.
+struct MapLanding {
+    map: Box<PublishedGeneration>,
+    view: LandingView,
+    pass: FilteredPagePass,
+    /// How often the pass was started again because the reader had opened another view.
+    restarts: u8,
+}
+
+/// What the page of an arriving map shows: the folder, and the filter with the folder it was
+/// applied in.
+#[derive(Debug, Eq, PartialEq)]
+struct LandingView {
+    folder: RelativePath,
+    filter: String,
+    filter_root: RelativePath,
 }
 
 /// The deletions that finished before the first map was shown. The scan went on through them, so
@@ -355,6 +388,10 @@ where
     generation_rebuild_target: Option<RelativePath>,
     /// Publications the store thread owes, oldest first: it answers in the order it was asked.
     publications: VecDeque<PendingPublication>,
+    /// The map of the oldest of `publications`, when it has arrived and its filtered page is still
+    /// being built.
+    map_landing: Option<MapLanding>,
+    map_landing_slice: Duration,
     /// Publications that ended, for the owner loop to finish its own part of: the loop drains them
     /// with [`App::take_finished_publication`].
     finished_publications: VecDeque<FinishedPublication>,
@@ -561,6 +598,8 @@ where
             generation_rebuild_invalidated: false,
             generation_rebuild_target: None,
             publications: VecDeque::new(),
+            map_landing: None,
+            map_landing_slice: MAP_LANDING_SLICE,
             finished_publications: VecDeque::new(),
             refresh_owed: false,
             removed_but_listed: Vec::new(),
@@ -1253,6 +1292,7 @@ where
     /// Stops the store thread and waits for it, for as long as `wait` allows: nothing writes the
     /// session's scratch storage afterwards, unless a forced stop left the thread behind.
     pub(crate) fn shutdown_scan_store(&mut self, wait: &mut ShutdownWait) -> Result<(), AppError> {
+        self.map_landing = None;
         self.scan_store
             .shutdown_with(wait)
             .map_err(AppError::Worker)
@@ -1319,8 +1359,8 @@ where
         })
     }
 
-    /// Applies what the store thread has reported since the last call. Returns whether it
-    /// reported anything.
+    /// Applies what the store thread has reported since the last call, and goes on with the page of
+    /// a map that has arrived. Returns whether there was anything to do.
     pub(crate) fn process_scan_store_events(&mut self) -> bool {
         let mut handled = false;
         for _ in 0..STORE_RESULT_CAPACITY {
@@ -1339,12 +1379,14 @@ where
                 StoreEvent::Failure(message) => self.scan_store_stopped(&message),
             }
         }
-        handled
+        handled | self.advance_map_landing()
     }
 
     /// The store thread reported a failure nothing else carries, or stopped: the results it still
     /// owed are not coming, so every publication outstanding ends as a failed one.
     fn scan_store_stopped(&mut self, failure: &str) {
+        // A map that has arrived is not one of those: it lands, and then the store fails.
+        self.land_waiting_map();
         self.fail_scan_store(failure.to_owned());
         while let Some(pending) = self.publications.pop_front() {
             self.settle_publication(pending, Err(failure.to_owned()));
@@ -1381,8 +1423,17 @@ where
         true
     }
 
-    /// The oldest publication outstanding has ended with `result`.
+    /// The oldest publication outstanding has ended with `result`. A map that needs a filtered page
+    /// stays outstanding until the page is built ([`MapLanding`]).
     fn apply_publication_result(&mut self, result: Result<Publication, String>) {
+        self.land_waiting_map();
+        let result = match result {
+            Ok(Publication::Published(map)) => match self.begin_map_landing(map) {
+                Ok(()) => return,
+                Err(map) => Ok(Publication::Published(map)),
+            },
+            other => other,
+        };
         let Some(pending) = self.publications.pop_front() else {
             return;
         };
@@ -1398,9 +1449,121 @@ where
             PendingPublication::Primary => self.complete_primary_publication(result),
             PendingPublication::Rebuild => self.complete_rebuild_publication(result),
             PendingPublication::Overlay { prefix } => {
-                self.complete_overlay_publication(result, &prefix);
+                self.complete_overlay_publication(result, &prefix, None);
             }
         }
+    }
+
+    /// The view that the oldest publication outstanding lands in, when it is a deletion's map and
+    /// the filter on screen outlives it. `None` when the map needs no filtered page.
+    fn landing_view(&self) -> Option<LandingView> {
+        let Some(PendingPublication::Overlay { prefix }) = self.publications.front() else {
+            return None;
+        };
+        if !self.scan_store_available {
+            return None;
+        }
+        let (filter, filter_root) = self
+            .snapshot_filter
+            .as_ref()
+            .filter(|(_, filter_root)| !filter_root.starts_with(prefix))?;
+        Some(LandingView {
+            folder: self.folder_without(prefix),
+            filter: filter.raw().to_owned(),
+            filter_root: filter_root.clone(),
+        })
+    }
+
+    /// The folder on screen, or the one that held `removed` when the folder went with it.
+    fn folder_without(&self, removed: &RelativePath) -> RelativePath {
+        let current = self.current_relative();
+        if current.starts_with(removed) {
+            relative_parent(removed)
+        } else {
+            current
+        }
+    }
+
+    fn filtered_page_pass(
+        &self,
+        map: &PublishedGeneration,
+        view: &LandingView,
+    ) -> Option<FilteredPagePass> {
+        let (filter, _) = self.snapshot_filter.as_ref()?;
+        FilteredPagePass::new(
+            map,
+            PageRequest::first(view.folder.clone(), SNAPSHOT_PAGE_ENTRIES),
+            filter.clone(),
+            &view.filter_root,
+        )
+        .ok()
+    }
+
+    /// Starts building the filtered page that `map` is to be shown with. Gives the map back when it
+    /// needs none, or when the page cannot be read: landing it then goes the way that answers that.
+    fn begin_map_landing(
+        &mut self,
+        map: Box<PublishedGeneration>,
+    ) -> Result<(), Box<PublishedGeneration>> {
+        let Some(view) = self.landing_view() else {
+            return Err(map);
+        };
+        let Some(pass) = self.filtered_page_pass(&map, &view) else {
+            return Err(map);
+        };
+        self.map_landing = Some(MapLanding {
+            map,
+            view,
+            pass,
+            restarts: 0,
+        });
+        Ok(())
+    }
+
+    /// Spends one slice on the page of the map that has arrived, and lands the map once the page is
+    /// complete. The page is for the view on screen: when the reader has opened another since, it is
+    /// started again for that one. Returns whether a map was waiting.
+    fn advance_map_landing(&mut self) -> bool {
+        let Some(mut landing) = self.map_landing.take() else {
+            return false;
+        };
+        let Some(view) = self.landing_view() else {
+            self.land_map(landing.map, None);
+            return true;
+        };
+        if view != landing.view {
+            let Some(pass) = self.filtered_page_pass(&landing.map, &view) else {
+                self.land_map(landing.map, None);
+                return true;
+            };
+            landing.pass = pass;
+            landing.view = view;
+            landing.restarts = landing.restarts.saturating_add(1);
+        }
+        let deadline = (landing.restarts <= MAX_MAP_LANDING_RESTARTS)
+            .then(|| Instant::now() + self.map_landing_slice);
+        match landing.pass.advance(&landing.map, deadline) {
+            Ok(None) => self.map_landing = Some(landing),
+            Ok(Some(page)) => self.land_map(landing.map, Some(page)),
+            // Landing the map reads the page again, and answers the failure as it always has.
+            Err(_) => self.land_map(landing.map, None),
+        }
+        true
+    }
+
+    /// Lands the map that waits for its filtered page, if one does, reading the page in one go: for
+    /// what cannot wait for it.
+    fn land_waiting_map(&mut self) {
+        if let Some(landing) = self.map_landing.take() {
+            self.land_map(landing.map, None);
+        }
+    }
+
+    fn land_map(&mut self, map: Box<PublishedGeneration>, page: Option<ScanPage>) {
+        let Some(PendingPublication::Overlay { prefix }) = self.publications.pop_front() else {
+            unreachable!("only a deletion's map waits for a page, as the oldest publication");
+        };
+        self.complete_overlay_publication(Ok(Publication::Published(map)), &prefix, page);
     }
 
     fn complete_primary_publication(&mut self, result: Result<Publication, String>) {
@@ -1471,10 +1634,13 @@ where
             .push_back(FinishedPublication::Rebuild { failure });
     }
 
+    /// A deletion's map has arrived, or is not coming. `page` is the page to show it with when that
+    /// was built before the map landed; without one it is read here.
     fn complete_overlay_publication(
         &mut self,
         result: Result<Publication, String>,
         prefix: &RelativePath,
+        page: Option<ScanPage>,
     ) {
         let publication = match result {
             Ok(publication) if self.scan_store_available => publication,
@@ -1503,16 +1669,13 @@ where
             self.render_and_update_board();
             return;
         }
-        let fallback = relative_parent(prefix);
-        let current = self.current_relative();
-        let desired = if current.starts_with(prefix) {
-            fallback.clone()
-        } else {
-            current
-        };
+        let desired = self.folder_without(prefix);
         self.invalidate_cached_pages_for_overlay(prefix);
-        if self.load_snapshot_page(&desired).is_err() && self.load_snapshot_page(&fallback).is_err()
-        {
+        let shown = match page {
+            Some(page) => self.install_snapshot_page(page, None),
+            None => self.load_snapshot_page(&desired),
+        };
+        if shown.is_err() && self.load_snapshot_page(&relative_parent(prefix)).is_err() {
             self.invalidate_snapshot_view_for_live_mutation();
         }
         self.render_and_update_board();
@@ -1580,30 +1743,30 @@ where
             || PageRequest::first(folder.clone(), SNAPSHOT_PAGE_ENTRIES),
             |after| PageRequest::after(folder.clone(), after.clone(), SNAPSHOT_PAGE_ENTRIES),
         );
-        let filter = self.snapshot_filter.clone();
-        let root_path = self.scan_root.clone();
-        let page_memory_limit = self.page_memory_limit;
-        let scan_store_stats = self.scan_store.storage_stats();
-        let page = {
-            let published = self
-                .scan_store
-                .published()
-                .ok_or_else(|| AppError::Model("scan generation was not published".to_string()))?;
-            match filter.as_ref() {
-                Some((pattern, filter_root)) => published
-                    .filtered_page(request, pattern, filter_root)
-                    .map_err(|error| AppError::Model(error.to_string()))?,
-                None => published
-                    .page(request)
-                    .map_err(|error| AppError::Model(error.to_string()))?,
-            }
-        };
+        let published = self
+            .scan_store
+            .published()
+            .ok_or_else(|| AppError::Model("scan generation was not published".to_string()))?;
+        let page = match self.snapshot_filter.as_ref() {
+            Some((pattern, filter_root)) => published.filtered_page(request, pattern, filter_root),
+            None => published.page(request),
+        }
+        .map_err(|error| AppError::Model(error.to_string()))?;
+        self.install_snapshot_page(page, after)
+    }
+
+    /// Puts a page of the published map, read with the filter in force, on screen.
+    fn install_snapshot_page(
+        &mut self,
+        page: ScanPage,
+        after: Option<PageCursor>,
+    ) -> Result<(), AppError> {
         let snapshot = SnapshotTree::from_page_with_filter(
-            root_path,
+            self.scan_root.clone(),
             page,
-            page_memory_limit,
-            scan_store_stats,
-            filter,
+            self.page_memory_limit,
+            self.scan_store.storage_stats(),
+            self.snapshot_filter.clone(),
         )
         .map_err(model_error)?;
         if let Some(cache) = self.snapshot_page_cache.as_mut() {
@@ -3014,6 +3177,12 @@ where
             let progress = if waited >= PUBLICATION_PROGRESS_DELAY {
                 self.scan_store
                     .publication_progress()
+                    // The store thread is done with a map that waits for its filtered page.
+                    .or_else(|| {
+                        self.map_landing
+                            .is_some()
+                            .then_some((ScanStore::PUBLISH_STAGES, ScanStore::PUBLISH_STAGES))
+                    })
                     .map(|(done, total)| PublicationProgress {
                         done,
                         total,
@@ -9216,6 +9385,175 @@ mod tests {
         open_folder(&mut app, "part03");
         assert_eq!(view_names(&app), ["part00"]);
         draw(&mut app, &mut animation, 2);
+    }
+
+    /// An app that filters a map of several blocks by `part00`, and whose reader has deleted
+    /// `victim/part05`: the map without it has arrived, and waits for its filtered page, which is
+    /// built a block at a time.
+    #[cfg(any(unix, windows))]
+    fn app_with_a_map_landing_under_a_filter() -> (tempfile::TempDir, App<TestBackend>) {
+        let root = tempfile::tempdir().expect("app root should exist");
+        let mut app = nested_app(root.path(), 6, 8, 40);
+        open_folder(&mut app, "victim");
+        apply_filter_text(&mut app, "part00");
+        assert_eq!(
+            view_names(&app),
+            ["part00", "part01", "part02", "part03", "part04", "part05"]
+        );
+        let target = deletion_target_in_the_map(root.path(), &app, "victim/part05");
+        let plan = crate::deletion::build_plan(root.path(), target, false)
+            .expect("target plan should build");
+        let report = removal_that_left_no_link(crate::deletion::execute_plan(
+            root.path(),
+            plan,
+            &std::sync::atomic::AtomicBool::new(false),
+            &std::sync::atomic::AtomicBool::new(false),
+        ));
+        app.map_landing_slice = Duration::ZERO;
+        assert!(app.complete_deletion(report));
+        assert!(app.process_scan_store_events());
+        assert_the_map_waits_for_its_page(&mut app);
+        (root, app)
+    }
+
+    /// Nothing that waits for the map goes on, and the reader still has the one before it.
+    #[cfg(any(unix, windows))]
+    fn assert_the_map_waits_for_its_page(app: &mut App<TestBackend>) {
+        assert!(app.map_landing.is_some());
+        assert!(app.scan_store_busy(), "the loop must keep going");
+        assert!(app.deletion_waits_for_store(), "no deletion may start");
+        assert_eq!(app.take_landed_refresh(), None);
+        assert_eq!(
+            app.scan_store.published_generation(),
+            Some(ScanGeneration::initial())
+        );
+        assert!(!view_names(app).contains(&"part05".to_owned()));
+    }
+
+    /// Goes on with the map that waits for its page until it has landed, and returns in how many
+    /// slices.
+    #[cfg(any(unix, windows))]
+    fn land_the_waiting_map(app: &mut App<TestBackend>) -> usize {
+        let mut slices = 0;
+        while app.scan_store_busy() {
+            assert!(app.process_scan_store_events());
+            slices += 1;
+            assert!(slices < 10_000, "the map never lands");
+        }
+        assert!(app.map_landing.is_none());
+        assert!(!map_lists(app, "victim/part05"));
+        assert_eq!(
+            app.scan_store.published_generation(),
+            Some(ScanGeneration::from_value(1))
+        );
+        slices
+    }
+
+    /// A map that lands under a filter needs a page that takes a pass over every entry. The reader
+    /// keeps the map they have until it is built, with everything that waits for the map waiting
+    /// on, and then gets the new map and its page at once.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_map_under_a_filter_lands_with_its_page_after_as_many_slices_as_that_takes() {
+        let (_root, mut app) = app_with_a_map_landing_under_a_filter();
+
+        for _ in 0..2 {
+            assert!(app.process_scan_store_events());
+            assert_the_map_waits_for_its_page(&mut app);
+        }
+        app.move_selected_right();
+        let chosen = cursor_on(&app).expect("the reader can move meanwhile");
+        land_the_waiting_map(&mut app);
+
+        assert!(app.visible_tree().has_filter());
+        assert_eq!(
+            listed_names(&app),
+            ["part00", "part01", "part02", "part03", "part04"]
+        );
+        assert_eq!(cursor_on(&app), Some(chosen));
+        assert!(!app.deletion_waits_for_store());
+        assert_eq!(
+            app.take_landed_refresh(),
+            Some(crate::test_events::RefreshOutcome::Published)
+        );
+        assert!(!app.generation_rebuild_required);
+    }
+
+    /// The page is for the view on screen when the map lands, not for the one the reader had when
+    /// it arrived: a folder they open meanwhile, another filter, or none.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_map_lands_in_the_view_the_reader_has_opened_meanwhile() {
+        let (_root, mut app) = app_with_a_map_landing_under_a_filter();
+        open_folder(&mut app, "part03");
+        land_the_waiting_map(&mut app);
+        assert!(app.current_folder_path().ends_with("victim/part03"));
+        assert_eq!(listed_names(&app), ["part00"]);
+
+        let (_root, mut app) = app_with_a_map_landing_under_a_filter();
+        apply_filter_text(&mut app, "part02");
+        land_the_waiting_map(&mut app);
+        assert_eq!(
+            app.snapshot_filter.as_ref().map(|(filter, _)| filter.raw()),
+            Some("part02")
+        );
+        assert_eq!(
+            listed_names(&app),
+            ["part00", "part01", "part02", "part03", "part04"]
+        );
+
+        let (_root, mut app) = app_with_a_map_landing_under_a_filter();
+        apply_filter_text(&mut app, "");
+        assert_eq!(land_the_waiting_map(&mut app), 1, "no pass is needed");
+        assert!(!app.visible_tree().has_filter());
+    }
+
+    /// A reader who opens a view after every slice would start the page again each time. They must
+    /// not hold off the map for good, nor the deletions that wait for it.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_reader_who_keeps_moving_cannot_hold_the_map_off() {
+        let (_root, mut app) = app_with_a_map_landing_under_a_filter();
+        let mut moves = 0;
+        while app.scan_store_busy() {
+            apply_filter_text(&mut app, if moves % 2 == 0 { "part01" } else { "part00" });
+            moves += 1;
+            assert!(moves < 100, "the map never lands");
+            assert!(app.process_scan_store_events());
+        }
+        assert_eq!(moves, usize::from(MAX_MAP_LANDING_RESTARTS) + 1);
+        assert!(!map_lists(&app, "victim/part05"));
+    }
+
+    /// A map whose page cannot be read is not shown, and the tree is scanned again, as when the page
+    /// was read in one go.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_map_whose_page_cannot_be_read_sends_the_map_back_to_a_scan() {
+        let (_root, mut app) = app_with_a_map_landing_under_a_filter();
+        truncate_scan_store_runs(&app);
+
+        while app.scan_store_busy() {
+            assert!(app.process_scan_store_events());
+        }
+
+        assert!(app.map_landing.is_none());
+        assert!(app.generation_rebuild_required);
+    }
+
+    /// A store that stops while a map waits for its page has delivered that map, and ends with no
+    /// publication outstanding.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_store_that_stops_while_a_map_waits_for_its_page_leaves_nothing_outstanding() {
+        let (_root, mut app) = app_with_a_map_landing_under_a_filter();
+
+        app.scan_store_stopped("the scan store thread stopped");
+
+        assert!(app.map_landing.is_none());
+        assert!(!app.scan_store_busy());
+        assert!(!app.scan_store_available);
+        assert!(app.request_deletion().is_none());
     }
 
     /// Makes every run file of the app's scan store unreadable, as a failing disk would.

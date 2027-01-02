@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use redb::{
     Builder as RedbBuilder, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition,
@@ -29,7 +30,7 @@ use super::path_reducer::{
     Coverage, DirectorySummary, PathEntryKind, PathObservation, SummaryMetrics, coverage_code,
     coverage_from_code,
 };
-use super::run_file::{RunError, RunKind, RunReader, RunWriter, SealedRun};
+use super::run_file::{RunError, RunKind, RunRangeReader, RunReader, RunWriter, SealedRun};
 use super::session::PublishedGeneration;
 use super::storage::ScanStoreStorage;
 use super::summary_metrics::{
@@ -659,6 +660,16 @@ impl PublishedGeneration {
             )?);
         };
         let (entries, next_after) = read_page_entries(self.child_query_run(), &request)?;
+        Ok(self.assemble_page(request.folder, &header, entries, next_after))
+    }
+
+    fn assemble_page(
+        &self,
+        folder: RelativePath,
+        header: &StoredHeader,
+        entries: Vec<ScanPageEntry>,
+        next_after: Option<PageCursor>,
+    ) -> ScanPage {
         let mut folder_metrics = header.metrics;
         let mut root_metrics = self.root_page_metrics();
         if self.unrecorded_path_count() > 0 {
@@ -677,9 +688,9 @@ impl PublishedGeneration {
             },
             metrics,
         });
-        Ok(ScanPage {
+        ScanPage {
             generation: self.generation(),
-            folder: request.folder,
+            folder,
             folder_metrics,
             folder_coverage: header.coverage,
             root_metrics,
@@ -688,7 +699,7 @@ impl PublishedGeneration {
             next_after,
             shared_allocation,
             unrecorded_path_count: self.unrecorded_path_count(),
-        })
+        }
     }
 
     /// Reads a bounded direct-child page whose entries have a matching path
@@ -703,45 +714,12 @@ impl PublishedGeneration {
         filter: &FilterPattern,
         filter_root: &RelativePath,
     ) -> Result<ScanPage, ScanPageError> {
-        validate_page_request(&request)?;
-        let Some(header) = read_header_from_run(self.child_query_run(), &request.folder)? else {
-            return Err(classify_missing_folder(
-                self.child_query_run(),
-                &request.folder,
-            )?);
-        };
-        let (entries, next_after) =
-            read_filtered_page_entries(self.child_query_run(), &request, filter, filter_root)?;
-        let mut folder_metrics = header.metrics;
-        let mut root_metrics = self.root_page_metrics();
-        if self.unrecorded_path_count() > 0 {
-            root_metrics.allocated_bytes.upper = None;
-            root_metrics.reclaimable_bytes.upper = None;
+        let mut pass = FilteredPagePass::new(self, request, filter.clone(), filter_root)?;
+        loop {
+            if let Some(page) = pass.advance(self, None)? {
+                return Ok(page);
+            }
         }
-        clear_uncertain_physical_bounds(&mut folder_metrics, header.coverage);
-        clear_uncertain_physical_bounds(&mut root_metrics, self.root_page_coverage());
-        let shared_allocation = header.shared.map(|metrics| SharedAllocationSummary {
-            coverage: if bounds_are_exact(metrics.allocated_bytes)
-                && bounds_are_exact(metrics.reclaimable_bytes)
-            {
-                Coverage::Complete
-            } else {
-                Coverage::Uncertain
-            },
-            metrics,
-        });
-        Ok(ScanPage {
-            generation: self.generation(),
-            folder: request.folder,
-            folder_metrics,
-            folder_coverage: header.coverage,
-            root_metrics,
-            root_coverage: self.root_page_coverage(),
-            entries,
-            next_after,
-            shared_allocation,
-            unrecorded_path_count: self.unrecorded_path_count(),
-        })
     }
 }
 
@@ -1777,87 +1755,175 @@ impl LiteralKey {
     }
 }
 
-/// Walks every record below the folder, on the main loop, so an entry costs as little as it can:
-/// it is ruled out by its stored key where that is enough, and only a match is decoded.
-fn read_filtered_page_entries(
-    run: &SealedRun,
-    request: &PageRequest,
-    filter: &FilterPattern,
-    filter_root: &RelativePath,
-) -> Result<(Vec<ScanPageEntry>, Option<PageCursor>), ScanPageError> {
-    let mut folder_key = Vec::new();
-    encode_path_key_into(&request.folder, &mut folder_key)?;
-    let mut filter_root_key = Vec::new();
-    encode_path_key_into(filter_root, &mut filter_root_key)?;
-    let literal = LiteralKey::new(filter);
-    let mut lower_bound = Vec::new();
-    page_entry_prefix_from_encoded(&folder_key, &mut lower_bound);
-    let mut reader = run.range_reader(&lower_bound)?;
-    let mut key = Vec::new();
-    let mut value = Vec::new();
-    let mut path_key = Vec::new();
-    // The child of the folder that the last match is or lies below. Another match below it
-    // changes nothing: the page has the child already, or has no place for it.
-    let mut settled_child_key = Vec::new();
-    let mut candidates: Vec<ScanPageEntry> = Vec::with_capacity(request.limit.saturating_add(1));
-    while reader.next_record_into(&mut key, &mut value)? {
-        if key < lower_bound {
-            continue;
+/// Builds one filtered page, a slice at a time.
+///
+/// The pass walks every record below the folder, on the main loop, so an entry costs as little as
+/// it can: it is ruled out by its stored key where that is enough, and only a match is decoded. It
+/// still grows with the map, so a caller that must not wait for all of it gives [`Self::advance`] a
+/// deadline and calls it again. Between calls the pass holds one block of records and at most one
+/// page of entries and a continuation candidate, whatever the size of the map.
+pub(crate) struct FilteredPagePass {
+    generation: ScanGeneration,
+    request: PageRequest,
+    filter: FilterPattern,
+    header: StoredHeader,
+    folder_key: Vec<u8>,
+    filter_root_key: Vec<u8>,
+    literal: Option<LiteralKey>,
+    lower_bound: Vec<u8>,
+    reader: RunRangeReader,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    path_key: Vec<u8>,
+    /// The child of the folder that the last match is or lies below. Another match below it
+    /// changes nothing: the page has the child already, or has no place for it.
+    settled_child_key: Vec<u8>,
+    candidates: Vec<ScanPageEntry>,
+}
+
+impl FilteredPagePass {
+    /// # Errors
+    ///
+    /// Returns an error for an invalid request, a corrupt record, or a missing or non-directory
+    /// folder in `map`.
+    pub(crate) fn new(
+        map: &PublishedGeneration,
+        request: PageRequest,
+        filter: FilterPattern,
+        filter_root: &RelativePath,
+    ) -> Result<Self, ScanPageError> {
+        validate_page_request(&request)?;
+        let run = map.child_query_run();
+        let Some(header) = read_header_from_run(run, &request.folder)? else {
+            return Err(classify_missing_folder(run, &request.folder)?);
+        };
+        let mut folder_key = Vec::new();
+        encode_path_key_into(&request.folder, &mut folder_key)?;
+        let mut filter_root_key = Vec::new();
+        encode_path_key_into(filter_root, &mut filter_root_key)?;
+        let mut lower_bound = Vec::new();
+        page_entry_prefix_from_encoded(&folder_key, &mut lower_bound);
+        Ok(Self {
+            generation: map.generation(),
+            literal: LiteralKey::new(&filter),
+            reader: run.range_reader(&lower_bound)?,
+            candidates: Vec::with_capacity(request.limit.saturating_add(1)),
+            request,
+            filter,
+            header,
+            folder_key,
+            filter_root_key,
+            lower_bound,
+            key: Vec::new(),
+            value: Vec::new(),
+            path_key: Vec::new(),
+            settled_child_key: Vec::new(),
+        })
+    }
+
+    /// Goes on with the pass over `map`, which must be the one it was started on, and returns the
+    /// page once it is complete. Past `deadline` it returns `None` at the next point where it can
+    /// stop, after a block of records or the lookup of a matching child: every call gets at least
+    /// that far, so a deadline already past cannot stop the pass from ending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a corrupt record. The pass cannot go on after one.
+    pub(crate) fn advance(
+        &mut self,
+        map: &PublishedGeneration,
+        deadline: Option<Instant>,
+    ) -> Result<Option<ScanPage>, ScanPageError> {
+        debug_assert_eq!(self.generation, map.generation());
+        while self
+            .reader
+            .next_record_into(&mut self.key, &mut self.value)?
+        {
+            let Some(looked_up) = self.visit_record(map.child_query_run())? else {
+                break;
+            };
+            if (looked_up || self.reader.at_block_end())
+                && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Ok(None);
+            }
         }
-        if !key.starts_with(&folder_key) {
-            break;
+        let limit = self.request.limit;
+        let next_after = (self.candidates.len() > limit)
+            .then(|| PageCursor::from_entry(&self.candidates[limit.saturating_sub(1)]));
+        self.candidates.truncate(limit);
+        Ok(Some(map.assemble_page(
+            self.request.folder.clone(),
+            &self.header,
+            std::mem::take(&mut self.candidates),
+            next_after,
+        )))
+    }
+
+    /// Takes the record just read into account. Returns whether that took a lookup of its own, or
+    /// `None` when the record lies past the folder, which ends the pass.
+    fn visit_record(&mut self, run: &SealedRun) -> Result<Option<bool>, ScanPageError> {
+        if self.key < self.lower_bound {
+            return Ok(Some(false));
         }
-        if value.first() == Some(&PAGE_HEADER_VERSION) {
-            continue;
+        if !self.key.starts_with(&self.folder_key) {
+            return Ok(None);
         }
-        if !settled_child_key.is_empty() && key.starts_with(&settled_child_key) {
-            continue;
+        if self.value.first() == Some(&PAGE_HEADER_VERSION) {
+            return Ok(Some(false));
         }
-        let parent_key_bytes = stored_entry_parent_key_bytes(&value)?;
-        child_path_key_from_record(&key, parent_key_bytes, &mut path_key)?;
-        let Some(relative_key) = path_key.strip_prefix(filter_root_key.as_slice()) else {
-            continue;
+        if !self.settled_child_key.is_empty() && self.key.starts_with(&self.settled_child_key) {
+            return Ok(Some(false));
+        }
+        let parent_key_bytes = stored_entry_parent_key_bytes(&self.value)?;
+        child_path_key_from_record(&self.key, parent_key_bytes, &mut self.path_key)?;
+        let Some(relative_key) = self.path_key.strip_prefix(self.filter_root_key.as_slice()) else {
+            return Ok(Some(false));
         };
         let parent_key_bytes =
             usize::try_from(parent_key_bytes).map_err(|_| PageRecordError::Malformed)?;
-        if literal.as_ref().is_some_and(|literal| {
-            !literal.may_match(&path_key, parent_key_bytes, filter_root_key.len())
+        if self.literal.as_ref().is_some_and(|literal| {
+            !literal.may_match(&self.path_key, parent_key_bytes, self.filter_root_key.len())
         }) {
-            continue;
+            return Ok(Some(false));
         }
-        if !filter.matches_path(&decode_path_key_to_path(relative_key)?, Path::new("")) {
-            continue;
+        if !self
+            .filter
+            .matches_path(&decode_path_key_to_path(relative_key)?, Path::new(""))
+        {
+            return Ok(Some(false));
         }
-        let entry = decode_stored_entry(&path_key, &value)?.into_page_entry();
-        let child = direct_child_under(&request.folder, &entry.path)?;
-        encode_path_key_into(&child, &mut settled_child_key)?;
-        let candidate = if child == entry.path {
-            entry
-        } else {
-            read_exact_entry_from_run(run, &request.folder, &child)?
+        let entry = decode_stored_entry(&self.path_key, &self.value)?.into_page_entry();
+        let child = direct_child_under(&self.request.folder, &entry.path)?;
+        encode_path_key_into(&child, &mut self.settled_child_key)?;
+        let looked_up = child != entry.path;
+        let candidate = if looked_up {
+            read_exact_entry_from_run(run, &self.request.folder, &child)?
                 .map(StoredEntry::into_page_entry)
                 .ok_or(PageRecordError::Malformed)?
+        } else {
+            entry
         };
-        if request
+        if self
+            .request
             .after
             .as_ref()
             .is_some_and(|after| !is_after_cursor(&candidate, after))
         {
-            continue;
+            return Ok(Some(looked_up));
         }
         // The order is total and ends with the path, so only the same child compares equal.
-        if let Err(position) =
-            candidates.binary_search_by(|existing| compare_page_entries(existing, &candidate))
-            && position <= request.limit
+        if let Err(position) = self
+            .candidates
+            .binary_search_by(|existing| compare_page_entries(existing, &candidate))
+            && position <= self.request.limit
         {
-            candidates.insert(position, candidate);
-            candidates.truncate(request.limit.saturating_add(1));
+            self.candidates.insert(position, candidate);
+            self.candidates
+                .truncate(self.request.limit.saturating_add(1));
         }
+        Ok(Some(looked_up))
     }
-    let next_after = (candidates.len() > request.limit)
-        .then(|| PageCursor::from_entry(&candidates[request.limit.saturating_sub(1)]));
-    candidates.truncate(request.limit);
-    Ok((candidates, next_after))
 }
 
 fn direct_child_under(
@@ -2342,6 +2408,59 @@ mod tests {
             .collect()
     }
 
+    /// The filtered page built in the smallest slices the pass can be cut into, and how many.
+    fn sliced_page(
+        published: &PublishedGeneration,
+        request: PageRequest,
+        filter: &FilterPattern,
+        filter_root: &RelativePath,
+    ) -> (ScanPage, usize) {
+        let mut pass = FilteredPagePass::new(published, request, filter.clone(), filter_root)
+            .expect("the pass should start");
+        for slices in 1..100_000 {
+            if let Some(page) = pass
+                .advance(published, Some(Instant::now()))
+                .expect("the pass should go on")
+            {
+                return (page, slices);
+            }
+        }
+        panic!("the pass did not end");
+    }
+
+    /// The filtered page built in one go, which must be the one built in slices.
+    fn page_whole_and_in_slices(
+        published: &PublishedGeneration,
+        request: PageRequest,
+        filter: &FilterPattern,
+        filter_root: &RelativePath,
+    ) -> Result<ScanPage, String> {
+        let page = published
+            .filtered_page(request.clone(), filter, filter_root)
+            .map_err(|error| error.to_string())?;
+        let (sliced, _) = sliced_page(published, request, filter, filter_root);
+        if sliced == page {
+            Ok(page)
+        } else {
+            Err("a pass cut into slices built another page".to_string())
+        }
+    }
+
+    /// A caller that gives a pass no time at all still gets a block or a lookup further with each
+    /// call, and so the page in the end: one block of a pass that matches nothing, each time.
+    #[test]
+    fn a_pass_with_no_time_left_goes_on_a_block_at_a_time() {
+        let (store, _) = nested_store(10, 10, 49, 0);
+        let published = store.published().expect("generation should publish");
+        let filter = FilterPattern::new("absent").expect("filter should compile");
+
+        let request = PageRequest::first(path(""), 512);
+        let (page, slices) = sliced_page(published, request, &filter, &path(""));
+
+        assert!(page.entries.is_empty());
+        assert!(slices > 2, "the map should take several blocks: {slices}");
+    }
+
     /// Every page of the filtered listing of `folder`, `limit` entries at a time.
     fn filtered_listing(
         published: &PublishedGeneration,
@@ -2357,9 +2476,7 @@ mod tests {
                 None => PageRequest::first(path(folder), limit),
                 Some(cursor) => PageRequest::after(path(folder), cursor, limit),
             };
-            let page = published
-                .filtered_page(request, filter, &path(filter_root))
-                .map_err(|error| error.to_string())?;
+            let page = page_whole_and_in_slices(published, request, filter, &path(filter_root))?;
             listing.extend(listed(&page));
             after = page.next_after;
             if after.is_none() {
@@ -2540,12 +2657,8 @@ mod tests {
                     .collect::<Vec<_>>();
                 expected.dedup();
                 matched += expected.len();
-                let page = published
-                    .filtered_page(
-                        PageRequest::first(folder.clone(), 64),
-                        &filter,
-                        &filter_root,
-                    )
+                let request = PageRequest::first(folder.clone(), 64);
+                let page = page_whole_and_in_slices(published, request, &filter, &filter_root)
                     .expect("filtered page should load");
                 let listed = page
                     .entries

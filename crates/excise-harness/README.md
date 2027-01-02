@@ -284,7 +284,7 @@ against the current state and never wait; put a `wait_*` or `settle` step before
 | `type` | `text` | Types literal text, one character at a time. |
 | `select` | `name`, `timeout_ms` | Selects the entry by name through the filter. |
 | `delete` | `name`, `kind` (`file` or `folder`), `path`, `confirm_with` (`y` or `enter`), `wait_for` (`finished` or `started`), `timeout_ms` | Deletes the selected entry through the confirmation dialog, or with Backspace alone when the scenario disables the confirmation. |
-| `wait_refresh` | `timeout_ms` | Waits until the map on screen has caught up with the deletions confirmed so far. |
+| `wait_refresh` | `press` (`up`, `down`, `left`, or `right`), `timeout_ms` | Waits until the map on screen has caught up with the deletions confirmed so far, pressing the arrow key meanwhile if `press` names one. |
 | `wait_fs_absent` | `path`, `timeout_ms` | Waits until the fixture-relative path no longer exists. |
 | `wait_fs_present` | `path`, `timeout_ms` | Waits until the fixture-relative path exists. |
 | `fs_mutate` | `op` (`appear`, `change`, `vanish`, `replace`), `path` | Changes the fixture while the program runs. |
@@ -427,7 +427,12 @@ Details that a table cannot carry:
   [In-process runner](#in-process-runner) for the barrier that stands in for it there). A deletion
   that removed nothing, a refusal, owes no refresh, so the step returns at once after it. Put it
   after every `delete` that anything which ends the run (`quit`, `expect_exit`, a measurement of
-  the quit) follows; it needs a `delete` step before it.
+  the quit) follows; it needs a `delete` step before it. With `press`, it presses that arrow key
+  until the map has caught up, each time 10 ms after the frame that answered the press before, and
+  records the slowest answer as the metric `refresh_input_to_frame_max_ms`: what building and
+  landing the map costs a reader who is moving, apart from the keys of the rest of the run. Only an
+  arrow key is accepted, because it can neither ask for a deletion nor confirm one. The in-process
+  runner, which times nothing, refuses a step with `press`.
 - **`expect_config`.** `key` is a dotted path into the configuration file the program saved: every
   name but the last is a table, and the last is a setting whose value is a string, which `equals`
   must match exactly (`key = "runtime.theme"`, `equals = "excise-light"`). Names are lowercase ASCII
@@ -553,6 +558,7 @@ which depends on the platform.
 | `delete-folder-while-scanning` | `delete-folder-while-scanning` | A folder deleted while the first scan is still running, with folders below it that the scan has not read yet, is no failure of the scan: the header goes on counting entries under a `SCANNING` badge with no `READ ERROR`, the folder is not on the map or in the selected-item panel meanwhile (the live map of the scan lists it until the scan's own map arrives, and the screen leaves it out), a key is answered, and once the scan ends a map without the folder replaces the first one (a rebuild behind it instead, where the removal cannot be described) and holds every other entry the scan found, and the program exits 0, not 2. `full` tier; Linux and macOS. |
 | `delete-file-in-large-map-250k` | `delete-file-while-scanning` | A file deleted from a completed map of 249,255 entries is off the screen, in the map and in the selected-item panel, when its deletion has ended and the departure is over, and the map still lists what survives; and the same once the map without it has landed. That map is a pass over every entry, about 2 s at this size on the machine this was written on, and the first look is made 0.8 s after the confirmation: it falls inside the pass on a machine that takes longer than that, and holds trivially on one that is quicker (the million-entry scenario keeps its margin). `full` tier; Linux and macOS. |
 | `delete-file-in-large-map-1m` | `delete-file-1m` | The same for a map of a million entries, the size of a home folder, where the map without the file takes about nine seconds to build on the machine it was measured on. `nightly` tier; Linux and macOS. |
+| `latency-under-filtered-refresh-1m` | `delete-file-1m` | With the filter `*.bin` on, a file deleted from a completed map of a million entries leaves a map whose page is read from every entry. Keys pressed from the end of the deletion until that map is on screen are each answered within 250 ms (`refresh_input_to_frame_max_ms`), and the map lists what the filter matches without the file. Reading the page in one go held the key that met it for about 400 ms on the machine it was measured on. `nightly` tier; Linux and macOS. |
 | `delete-queue-in-large-map-250k` | `delete-queue-250k` | Four folders confirmed one after the other in a completed map of about 244,000 entries are all removed, and the queue says why it waits. The deletion after the first starts only when the map without the one before it has landed (the next overlay derives from that map), which is a pass over every entry, about 2 s at this size on the machine this was written on. For that time the header says `updating the map`, with the stages the map has got through and the seconds the wait has taken, the tile reads `Waiting for map`, and the selected-item panel says the deletion is waiting for the map to update, where all three said `Queued` and nothing moved. Keys must be answered within 150 ms (`input_to_frame_p99_ms`; the default is 50 ms), because a filter reads every entry of the map on the loop that reads keys. `full` tier; Linux and macOS. |
 | `delete-tree-confirmed-with-enter` | `nested` | Enter confirms, and a folder goes with the folder inside it while the files beside it stay. |
 | `delete-tree-narrow-terminal` | `nested` | The same in a terminal 60 columns wide. Linux and macOS: on Windows the fixture's path (under the runner's temporary directory, every backslash doubled on screen) is longer than a 60-column dialog shows, and the `delete` step refuses a path it cannot read whole. |
@@ -876,6 +882,7 @@ run summary use the same names.
 |---|---|
 | `first_frame_ms`, `scan_complete_ms` | Spawn to the first `frame` event, and to `scan_complete`. `run_e2e` launches the binary once with `--version` before its first run, in an isolated environment with a 10 s limit, so the first measured session does not include the one-time code-signature assessment that macOS applies to a new binary (over 300 ms on its first launch against 5 to 8 ms afterwards). A warm-up that fails or times out stops the matrix with an error. |
 | `input_to_frame_p50_ms`, `input_to_frame_p99_ms`, `input_to_frame_max_ms`, `input_samples` | For each key written while the previous one had been answered: the write to the first frame that reflects it, as defined under [Runner semantics](#runner-semantics): its `inputs` counter, less the inputs the program counted of its own before the first key, covers the key. |
+| `refresh_input_to_frame_max_ms` | The slowest of those among the keys that a `wait_refresh` step with `press` sent. |
 | `max_stall_ms` | The longest gap between two frames inside a window in which the program was active (scanning, or working on a deletion or an input). |
 | `quit_ms`, `delete_ms` | The confirmation key to the exit of the process, and to `deletion_finished`. |
 | `output_bytes`, `output_bytes_per_s`, `frames`, `inputs_sent` | Terminal output and its rate, frames drawn, and input events sent. |

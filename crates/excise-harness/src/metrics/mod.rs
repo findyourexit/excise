@@ -11,6 +11,7 @@
 //! | `scan_complete_ms` | Spawn to the `scan_complete` event. |
 //! | `input_to_frame_p50_ms`, `input_to_frame_p99_ms`, `input_to_frame_max_ms` | Isolated input to the first frame that reflects it. The program's `inputs` counter can include inputs of its own, which the definition of a reflecting frame below takes out. |
 //! | `input_samples` | How many isolated inputs were timed. |
+//! | `refresh_input_to_frame_max_ms` | The same for the keys a `wait_refresh` step with `press` sent: the slowest. |
 //! | `max_stall_ms` | The longest gap between frames inside an active window. |
 //! | `quit_ms` | The quit confirmation to the exit of the process. |
 //! | `delete_ms` | The deletion confirmation to the `deletion_finished` event. |
@@ -204,9 +205,15 @@ impl Recorder {
     /// The isolated input timings so far: each input's latency in milliseconds.
     #[must_use]
     pub fn input_latencies(&self, events: &[Event]) -> Vec<f64> {
+        self.input_latencies_after(events, 0)
+    }
+
+    /// The isolated input timings of the inputs sent after the first `sent`.
+    #[must_use]
+    pub fn input_latencies_after(&self, events: &[Event], sent: u64) -> Vec<f64> {
         self.inputs
             .iter()
-            .filter(|input| input.isolated)
+            .filter(|input| input.isolated && input.cumulative > sent)
             .filter_map(|input| {
                 events
                     .iter()
@@ -493,6 +500,11 @@ mod tests {
         assert_eq!(latencies.len(), 2);
         assert!((latencies[0] - 12.0).abs() < 1e-6, "{latencies:?}");
         assert!((latencies[1] - 200.0).abs() < 1e-6, "{latencies:?}");
+        assert_eq!(
+            recorder.input_latencies_after(&events, 1),
+            latencies[1..],
+            "only the inputs sent after the first"
+        );
     }
 
     #[test]

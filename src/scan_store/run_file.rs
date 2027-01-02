@@ -886,6 +886,12 @@ impl RunRangeReader {
         }
     }
 
+    /// Whether every record of the block read last has been returned, so that the next one costs
+    /// another block: a read, and its checksum.
+    pub(crate) const fn at_block_end(&self) -> bool {
+        self.block_records == 0
+    }
+
     /// Decodes the next traversed record into caller-owned reusable buffers.
     ///
     /// # Errors

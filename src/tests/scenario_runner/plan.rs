@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use excise_harness::fixture::OwnershipError;
-use excise_harness::scenario::{DeleteWait, Region, Scenario, Step, ValidationErrors};
+use excise_harness::scenario::{DeleteWait, Region, Scenario, Step, ValidationErrors, WaitRefresh};
 use regex::Regex;
 use thiserror::Error;
 
@@ -87,8 +87,9 @@ pub struct Plan {
 /// * `delete` with `wait_for = "started"` needs the deletion to keep running after the step
 ///   returns, observed by a step that runs meanwhile; the in-process barrier instead drains the
 ///   owner loop to quiescence, which would just finish the deletion.
-/// * `expect_budget` and `measure` judge timing and resources; the barrier drains the owner loop
-///   outside the production scheduling path, so in-process timing means nothing.
+/// * `expect_budget`, `measure`, and `wait_refresh` with `press` judge timing and resources; the
+///   barrier drains the owner loop outside the production scheduling path, so in-process timing
+///   means nothing.
 /// * `expect_exit` with `terminal_restored = false` asserts a terminal that was left unrestored,
 ///   which an in-process run cannot produce. `terminal_restored = true` is accepted and not
 ///   evaluated: there is no terminal to inspect.
@@ -109,7 +110,9 @@ pub fn unsupported_steps(scenario: &Scenario) -> Vec<UnsupportedStep> {
             Step::WaitEvent(_) => {
                 Some("the event channel belongs to a separate process; an in-process run has none")
             }
-            Step::ExpectBudget(_) | Step::Measure(_) => Some(
+            Step::ExpectBudget(_)
+            | Step::Measure(_)
+            | Step::WaitRefresh(WaitRefresh { press: Some(_), .. }) => Some(
                 "timing and resources are never judged in-process: the barrier drains the owner \
                  loop outside the production scheduling path",
             ),
