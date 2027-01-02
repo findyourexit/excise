@@ -630,6 +630,36 @@ pub struct WaitRefresh {
     /// The bound on the wait.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    /// A key to keep pressing meanwhile, one press at a time, to time how long the program takes to
+    /// answer while the replacement is built and lands. The slowest answer is the metric
+    /// `refresh_input_to_frame_max_ms`. Pseudo-terminal only: the in-process runner times nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<ArrowKey>,
+}
+
+string_enum! {
+    /// A key that only moves the cursor, so pressing it any number of times is safe anywhere.
+    pub enum ArrowKey {
+        /// Arrow up.
+        Up => "up",
+        /// Arrow down.
+        Down => "down",
+        /// Arrow left.
+        Left => "left",
+        /// Arrow right.
+        Right => "right",
+    }
+}
+
+impl From<ArrowKey> for KeyName {
+    fn from(key: ArrowKey) -> Self {
+        match key {
+            ArrowKey::Up => Self::Up,
+            ArrowKey::Down => Self::Down,
+            ArrowKey::Left => Self::Left,
+            ArrowKey::Right => Self::Right,
+        }
+    }
 }
 
 /// Performs the ordinary confirmed quit: presses `q`, waits for the quit prompt, and confirms.

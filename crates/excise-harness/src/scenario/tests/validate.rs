@@ -71,7 +71,10 @@ fn waiting_steps(timeout_ms: u64) -> Vec<Step> {
             wait_for: DeleteWait::Finished,
             timeout_ms,
         }),
-        Step::WaitRefresh(WaitRefresh { timeout_ms }),
+        Step::WaitRefresh(WaitRefresh {
+            timeout_ms,
+            press: None,
+        }),
         Step::WaitFsAbsent(WaitFs {
             path: "victim".to_owned(),
             timeout_ms,
@@ -1419,6 +1422,7 @@ fn the_refusal_to_delete_the_marker_names_the_step_and_the_marker() {
 fn a_wait_refresh_needs_a_delete_step_before_it() {
     let wait_refresh = Step::WaitRefresh(WaitRefresh {
         timeout_ms: DEFAULT_TIMEOUT_MS,
+        press: None,
     });
     let refused = |error_index| {
         [ValidationError::Step {

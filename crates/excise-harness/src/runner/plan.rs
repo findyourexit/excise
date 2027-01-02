@@ -15,7 +15,7 @@ use crate::{
         input::InputScan,
         keys::{encode_key, encode_text},
     },
-    scenario::{Region, Scenario, Signal, Step, WaitText},
+    scenario::{Region, Scenario, Signal, Step, WaitRefresh, WaitText},
 };
 
 use super::{
@@ -151,6 +151,11 @@ fn prepare_step(scenario: &Scenario, index: usize, step: &Step) -> Result<Prepar
         Step::Key(press) => encode_key(press.key, press.ctrl, press.alt)
             .map(Prepared::Key)
             .map_err(|error| invalid(error.to_string())),
+        Step::WaitRefresh(WaitRefresh {
+            press: Some(key), ..
+        }) => encode_key((*key).into(), false, false)
+            .map(Prepared::Key)
+            .map_err(|error| invalid(error.to_string())),
         Step::Type(typed) => encode_text(&typed.text)
             .map(Prepared::Typed)
             .map_err(|error| invalid(error.to_string())),
@@ -208,7 +213,7 @@ fn prepare_step(scenario: &Scenario, index: usize, step: &Step) -> Result<Prepar
         | Step::Measure(_)
         | Step::Idle(_)
         | Step::Settle(_)
-        | Step::WaitRefresh(_)
+        | Step::WaitRefresh(WaitRefresh { press: None, .. })
         | Step::Quit(_)
         | Step::FsMutate(_) => Ok(Prepared::Nothing),
     }
@@ -296,6 +301,9 @@ pub(crate) fn describe_step(step: &Step) -> String {
         Step::Measure(measure) => format!("measure {} {}", measure.marker, measure.name),
         Step::Idle(idle) => format!("idle after {} ms for {} ms", idle.after_ms, idle.window_ms),
         Step::Settle(_) => "settle".to_owned(),
+        Step::WaitRefresh(WaitRefresh {
+            press: Some(key), ..
+        }) => format!("wait_refresh pressing {key}"),
         Step::WaitRefresh(_) => "wait_refresh".to_owned(),
         Step::Quit(_) => "quit".to_owned(),
     }

@@ -1,0 +1,86 @@
+schema_version = 1
+name = "latency-under-filtered-refresh-1m"
+description = "With a filter on, the map that follows a deletion needs a page read from every one of its million entries before it can be shown. Keys pressed without pause from the end of the deletion until that map is on screen are all answered promptly: the page is built a slice at a time between them, where reading it in one go held one key for about 400 ms. The filter is a glob, which costs more for each entry than a name does, and the map it leaves lists what it matches without the deleted file."
+fixture = "delete-file-1m"
+sentinels = ["keep-a.bin", "docs/keep-0.txt"]
+profiles = ["default"]
+tier = "nightly"
+platforms = ["linux", "macos"]
+
+[terminal]
+cols = 120
+rows = 40
+
+# The slowest of several hundred keys, over the seconds in which the store thread reads and writes
+# the whole map, so a busy machine or disk shows in it: the limit is above the ordinary 50 ms for
+# that, and below the 400 ms that the page took when it was read in one go.
+[budgets]
+input_to_frame_p99_ms = 250
+
+[[steps]]
+step = "wait_header"
+state = "complete"
+timeout_ms = 1800000
+
+# Applying the filter reads the page in one go and is slow by itself, so the run's own slowest key
+# says nothing here: only the keys of the `wait_refresh` step below are judged.
+[[steps]]
+step = "key"
+key = "/"
+
+[[steps]]
+step = "type"
+text = "*.bin"
+
+[[steps]]
+step = "key"
+key = "enter"
+
+[[steps]]
+step = "settle"
+timeout_ms = 20000
+
+# The largest match.
+[[steps]]
+step = "wait_text"
+text = "victim.bin"
+region = { rows = [31, 31] }
+timeout_ms = 10000
+
+[[steps]]
+step = "delete"
+name = "victim.bin"
+kind = "file"
+timeout_ms = 60000
+
+# The map without the file takes seconds to build, and then lands under the filter: the keys are
+# pressed through both.
+[[steps]]
+step = "wait_refresh"
+press = "down"
+timeout_ms = 300000
+
+[[steps]]
+step = "expect_budget"
+budget = "input_to_frame_p99_ms"
+metric = "refresh_input_to_frame_max_ms"
+
+[[steps]]
+step = "expect_screen"
+region = { rows = [3, 29] }
+contains = ["keep-a.bin"]
+not_contains = ["victim.bin", "docs", "bulk"]
+
+[[steps]]
+step = "expect_fs"
+present = ["keep-a.bin", "docs/keep-0.txt"]
+absent = ["victim.bin"]
+
+[[steps]]
+step = "quit"
+
+[[steps]]
+step = "expect_exit"
+code = 0
+terminal_restored = true
+residue = "none"
