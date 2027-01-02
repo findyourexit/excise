@@ -15,7 +15,7 @@ portable-pty = "0.9.0"
 regex = "1.13.2"
 rustix = { version = "1.1.7", features = ["process", "system"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 sha2 = { version = "0.11.3", default-features = false }
 shell-words = "1.1.1"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
